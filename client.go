@@ -98,23 +98,24 @@ type Event struct {
 // Client asynchronously batches product analytics events to POST /batch.
 // It is safe for concurrent use by multiple goroutines.
 type Client struct {
-	endpoint           string
-	decideEndpoint     string
-	otlpTracesEndpoint string
-	otlpLogsEndpoint   string
-	flushInterval      time.Duration
-	maxBatchSize       int
-	maxQueueSize       int
-	maxRetries         int
-	httpClient         *http.Client
-	apiKey             string
-	otlpKey            string
-	serviceName        string
-	release            string
-	environment        string
-	onError            func(error)
-	flagCacheTTL       time.Duration
-	flagTimeout        time.Duration
+	endpoint                 string
+	decideEndpoint           string
+	otlpTracesEndpoint       string
+	otlpLogsEndpoint         string
+	dbSchemaSnapshotEndpoint string
+	flushInterval            time.Duration
+	maxBatchSize             int
+	maxQueueSize             int
+	maxRetries               int
+	httpClient               *http.Client
+	apiKey                   string
+	otlpKey                  string
+	serviceName              string
+	release                  string
+	environment              string
+	onError                  func(error)
+	flagCacheTTL             time.Duration
+	flagTimeout              time.Duration
 
 	flagCacheMu         sync.RWMutex
 	flagCache           map[string]featureFlagCacheEntry
@@ -214,31 +215,32 @@ func NewClient(cfg Config) (*Client, error) {
 	workerCtx, workerCancel := context.WithCancel(context.Background())
 	baseEndpoint := strings.TrimRight(host, "/")
 	c := &Client{
-		endpoint:            baseEndpoint + "/batch",
-		decideEndpoint:      baseEndpoint + "/decide",
-		otlpTracesEndpoint:  baseEndpoint + "/otlp/v1/traces",
-		otlpLogsEndpoint:    baseEndpoint + "/otlp/v1/logs",
-		flushInterval:       flushInterval,
-		maxBatchSize:        maxBatchSize,
-		maxQueueSize:        maxQueueSize,
-		maxRetries:          maxRetries,
-		httpClient:          httpClient,
-		apiKey:              apiKey,
-		otlpKey:             strings.TrimSpace(cfg.OTLPKey),
-		serviceName:         serviceName,
-		release:             strings.TrimSpace(cfg.Release),
-		environment:         strings.TrimSpace(cfg.Environment),
-		onError:             cfg.OnError,
-		flagCacheTTL:        flagCacheTTL,
-		flagTimeout:         flagTimeout,
-		flagCache:           make(map[string]featureFlagCacheEntry),
-		flagRefreshInFlight: make(map[string]struct{}),
-		flagFailureUntil:    make(map[string]time.Time),
-		wake:                make(chan struct{}, 1),
-		stopWorker:          make(chan struct{}),
-		workerDone:          make(chan struct{}),
-		workerCtx:           workerCtx,
-		workerCancel:        workerCancel,
+		endpoint:                 baseEndpoint + "/batch",
+		decideEndpoint:           baseEndpoint + "/decide",
+		otlpTracesEndpoint:       baseEndpoint + "/otlp/v1/traces",
+		otlpLogsEndpoint:         baseEndpoint + "/otlp/v1/logs",
+		dbSchemaSnapshotEndpoint: baseEndpoint + "/api/db/schema-snapshot",
+		flushInterval:            flushInterval,
+		maxBatchSize:             maxBatchSize,
+		maxQueueSize:             maxQueueSize,
+		maxRetries:               maxRetries,
+		httpClient:               httpClient,
+		apiKey:                   apiKey,
+		otlpKey:                  strings.TrimSpace(cfg.OTLPKey),
+		serviceName:              serviceName,
+		release:                  strings.TrimSpace(cfg.Release),
+		environment:              strings.TrimSpace(cfg.Environment),
+		onError:                  cfg.OnError,
+		flagCacheTTL:             flagCacheTTL,
+		flagTimeout:              flagTimeout,
+		flagCache:                make(map[string]featureFlagCacheEntry),
+		flagRefreshInFlight:      make(map[string]struct{}),
+		flagFailureUntil:         make(map[string]time.Time),
+		wake:                     make(chan struct{}, 1),
+		stopWorker:               make(chan struct{}),
+		workerDone:               make(chan struct{}),
+		workerCtx:                workerCtx,
+		workerCancel:             workerCancel,
 	}
 	go c.worker()
 	return c, nil
