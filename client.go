@@ -63,6 +63,12 @@ type Config struct {
 	// ServiceName is emitted as the OTLP resource service.name. Zero uses
 	// "unknown" when spans or logs are exported.
 	ServiceName string
+	// ServiceNamespace is emitted as the OTLP resource service.namespace. Give
+	// services that belong to one system (an API and its worker) the same
+	// namespace so Zenith's Database Map treats their shared tables as one
+	// owner. Empty falls back to service.namespace in the standard
+	// OTEL_RESOURCE_ATTRIBUTES environment variable (read by NewClient).
+	ServiceNamespace string
 	// Release is emitted as the OTLP resource service.version.
 	Release string
 	// Environment is emitted as the OTLP resource deployment.environment.
@@ -128,6 +134,7 @@ type Client struct {
 	apiKey                   string
 	otlpKey                  string
 	serviceName              string
+	serviceNamespace         string
 	release                  string
 	environment              string
 	onError                  func(error)
@@ -262,6 +269,7 @@ func NewClient(cfg Config) (*Client, error) {
 		apiKey:                   apiKey,
 		otlpKey:                  otlpKey,
 		serviceName:              serviceName,
+		serviceNamespace:         resolveServiceNamespace(cfg.ServiceNamespace),
 		release:                  strings.TrimSpace(cfg.Release),
 		environment:              strings.TrimSpace(cfg.Environment),
 		onError:                  cfg.OnError,

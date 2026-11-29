@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 type otlpRecordedRequest struct {
@@ -757,5 +758,65 @@ func TestOTELSDKDisabledTurnsOffOTLPAndSchemaButNotAnalytics(t *testing.T) {
 	}
 	if count("/batch") != 1 || count("/decide") != 1 {
 		t.Fatalf("analytics/flags must be unaffected: batch=%d decide=%d", count("/batch"), count("/decide"))
+	}
+}
+
+func TestServiceNamespaceFromConfigOrOTELResourceAttributes(t *testing.T) {
+	cases := []struct {
+		name     string
+		explicit string
+		env      string
+		want     string
+	}{
+		{"explicit wins", "meridian", "service.namespace=other", "meridian"},
+		{"from env", "", "deployment.environment=prod, service.namespace = meridian ,team=core", "meridian"},
+		{"percent-encoded", "", "service.namespace=api%20core%2Cworkers", "api core,workers"},
+		{"last occurrence wins", "", "service.namespace=a,service.namespace=b", "b"},
+		{"bad escape kept verbatim", "", "service.namespace=100%zz", "100%zz"},
+		{"control characters dropped", "", "service.namespace=bad%0Aline", ""},
+		{"malformed entries ignored", "", "=,,service.namespace,=x,service.namespacex=1", ""},
+		{"absent", "", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OTEL_RESOURCE_ATTRIBUTES", tc.env)
+			if got := resolveServiceNamespace(tc.explicit); got != tc.want {
+				t.Fatalf("resolveServiceNamespace(%q) with env %q = %q, want %q", tc.explicit, tc.env, got, tc.want)
+			}
+		})
+	}
+	long := strings.Repeat("é", 200)
+	if got := resourceAttributeFromEnv("service.namespace="+long, "service.namespace"); len(got) > maxResourceAttributeValueBytes || !utf8.ValidString(got) {
+		t.Fatalf("long value not capped on a rune boundary: %d bytes", len(got))
+	}
+}
+
+func TestServiceNamespaceIsExportedAsResourceAttribute(t *testing.T) {
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service.namespace=from-env")
+	server, requests := otlpRecorderServer(t)
+	client := newOTLPTestClient(t, server.URL, func(cfg *Config) { cfg.ServiceNamespace = "meridian" })
+	defer func() { _ = client.Close(context.Background()) }()
+	_, span := client.StartSpan(context.Background(), "UPDATE devices", WithSpanKind("client"))
+	span.End()
+	if err := client.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	resource, _ := firstOfKind(t, decodeJSONMap(t, receiveOTLPRequest(t, requests).body), "resourceSpans", "scopeSpans", "spans")
+	if got := otlpAttrsToMap(t, resource)["service.namespace"]; got != "meridian" {
+		t.Fatalf("service.namespace = %v, want meridian", got)
+	}
+
+	// Without an explicit value the environment variable is used.
+	server2, requests2 := otlpRecorderServer(t)
+	client2 := newOTLPTestClient(t, server2.URL, nil)
+	defer func() { _ = client2.Close(context.Background()) }()
+	_, span2 := client2.StartSpan(context.Background(), "SELECT 1", WithSpanKind("client"))
+	span2.End()
+	if err := client2.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	resource2, _ := firstOfKind(t, decodeJSONMap(t, receiveOTLPRequest(t, requests2).body), "resourceSpans", "scopeSpans", "spans")
+	if got := otlpAttrsToMap(t, resource2)["service.namespace"]; got != "from-env" {
+		t.Fatalf("service.namespace = %v, want from-env", got)
 	}
 }

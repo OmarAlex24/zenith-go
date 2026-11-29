@@ -10,6 +10,8 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
+	"os"
 	"reflect"
 	"sort"
 	"strconv"
@@ -921,6 +923,9 @@ func (c *Client) otlpResourceAttributes() []any {
 		serviceName = "unknown"
 	}
 	attrs := []any{otlpAttribute("service.name", serviceName)}
+	if c.serviceNamespace != "" {
+		attrs = append(attrs, otlpAttribute("service.namespace", c.serviceNamespace))
+	}
 	if c.release != "" {
 		attrs = append(attrs, otlpAttribute("service.version", c.release))
 	}
@@ -928,6 +933,46 @@ func (c *Client) otlpResourceAttributes() []any {
 		attrs = append(attrs, otlpAttribute("deployment.environment", c.environment))
 	}
 	return attrs
+}
+
+// maxResourceAttributeValueBytes bounds values read from OTEL_RESOURCE_ATTRIBUTES.
+const maxResourceAttributeValueBytes = 255
+
+// resolveServiceNamespace returns the explicit Config value, else
+// service.namespace from OTEL_RESOURCE_ATTRIBUTES, else "".
+func resolveServiceNamespace(explicit string) string {
+	if value := strings.TrimSpace(explicit); value != "" {
+		return value
+	}
+	return resourceAttributeFromEnv(os.Getenv("OTEL_RESOURCE_ATTRIBUTES"), "service.namespace")
+}
+
+// resourceAttributeFromEnv extracts one key from an OTEL_RESOURCE_ATTRIBUTES
+// value ("k1=v1,k2=v2", values percent-encoded per the OpenTelemetry spec). It
+// never panics: malformed entries are skipped, undecodable values are used
+// verbatim, control characters drop the value, and long values are cut on a
+// UTF-8 boundary.
+func resourceAttributeFromEnv(raw, key string) string {
+	found := ""
+	for _, entry := range strings.Split(raw, ",") {
+		name, value, ok := strings.Cut(entry, "=")
+		if !ok || strings.TrimSpace(name) != key {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if decoded, err := url.PathUnescape(value); err == nil {
+			value = decoded
+		}
+		if strings.IndexFunc(value, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+			continue
+		}
+		for len(value) > maxResourceAttributeValueBytes {
+			_, size := utf8.DecodeLastRuneInString(value)
+			value = value[:len(value)-size]
+		}
+		found = value // the last occurrence wins, like the OTel SDKs
+	}
+	return found
 }
 
 func otlpSpanKindNumber(kind string) int {
