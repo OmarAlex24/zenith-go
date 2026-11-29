@@ -381,6 +381,12 @@ func (s *Span) markError(message string) {
 }
 
 // DBQuery describes one completed database operation for RecordDBQuery.
+//
+// Statement is sent raw and normalized by the Zenith server into a literal-free
+// template. Always set System (the OTel db.system value: "postgresql",
+// "mysql", "mongodb", ...): it decides whether double-quoted text is an
+// identifier (PostgreSQL "user", kept for the Database Map) or a value (MySQL
+// "a@b.com", MongoDB JSON string values), so values never reach the template.
 type DBQuery struct {
 	System       string
 	Statement    string
