@@ -394,9 +394,10 @@ type DBQuery struct {
 
 // RecordDBQuery emits one completed client DB span using the trace and parent
 // span IDs carried by ctx. It is designed for database/sql, pgx, and ORM
-// hooks. With no configured OTLPKey it is a clean no-op.
+// hooks. With no configured OTLPKey, a disabled client, or
+// OTEL_SDK_DISABLED=true it is a clean no-op.
 func (c *Client) RecordDBQuery(ctx context.Context, q DBQuery) error {
-	if c == nil || c.otlpKey == "" {
+	if !c.otlpEnabled() {
 		return nil
 	}
 	if ctx == nil {
@@ -474,9 +475,10 @@ func (c *Client) RecordDBQuery(ctx context.Context, q DBQuery) error {
 // Log queues one structured OTLP log record for asynchronous export. Severity
 // accepts trace, debug, info, warn, error, or fatal (case-insensitive) and
 // defaults to info. Trace/span correlation and org/person identity are read
-// automatically from ctx. With no configured OTLPKey it is a clean no-op.
+// automatically from ctx. With no configured OTLPKey, a disabled client, or
+// OTEL_SDK_DISABLED=true it is a clean no-op.
 func (c *Client) Log(ctx context.Context, severity string, body string, attrs map[string]any) error {
-	if c == nil || c.otlpKey == "" {
+	if !c.otlpEnabled() {
 		return nil
 	}
 	if ctx == nil {
@@ -557,7 +559,7 @@ type otelLogExport struct {
 }
 
 func (c *Client) enqueueSpan(span otelSpanExport) error {
-	if c == nil || c.otlpKey == "" {
+	if !c.otlpEnabled() {
 		return nil
 	}
 	c.mu.Lock()
@@ -570,6 +572,7 @@ func (c *Client) enqueueSpan(span otelSpanExport) error {
 		return ErrQueueFull
 	}
 	c.spanQueue = append(c.spanQueue, span)
+	c.ensureWorkerLocked()
 	shouldWake := len(c.spanQueue) >= c.maxBatchSize
 	c.mu.Unlock()
 	if shouldWake {
@@ -579,7 +582,7 @@ func (c *Client) enqueueSpan(span otelSpanExport) error {
 }
 
 func (c *Client) enqueueLog(record otelLogExport) error {
-	if c == nil || c.otlpKey == "" {
+	if !c.otlpEnabled() {
 		return nil
 	}
 	c.mu.Lock()
@@ -592,6 +595,7 @@ func (c *Client) enqueueLog(record otelLogExport) error {
 		return ErrQueueFull
 	}
 	c.logQueue = append(c.logQueue, record)
+	c.ensureWorkerLocked()
 	shouldWake := len(c.logQueue) >= c.maxBatchSize
 	c.mu.Unlock()
 	if shouldWake {

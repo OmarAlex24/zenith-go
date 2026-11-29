@@ -524,8 +524,8 @@ func TestCaptureValidationAndConfigValidation(t *testing.T) {
 	if _, err := NewClient(Config{APIKey: "key"}); err == nil {
 		t.Fatal("NewClient without Host should fail")
 	}
-	if _, err := NewClient(Config{Host: "http://example.com"}); err == nil {
-		t.Fatal("NewClient without APIKey should fail")
+	if _, err := NewClient(Config{Host: "http://example.com"}); err == nil || !strings.Contains(err.Error(), "APIKey") || !strings.Contains(err.Error(), "OTLPKey") {
+		t.Fatalf("NewClient without APIKey or OTLPKey should fail naming both keys, got %v", err)
 	}
 
 	server, _, _ := batchRecorderServer(t, nil)
@@ -595,5 +595,205 @@ func TestParseRetryAfter(t *testing.T) {
 
 	if _, ok = parseRetryAfter("not-a-date", now); ok {
 		t.Fatal("parseRetryAfter invalid value must report false")
+	}
+}
+
+type countingRoundTripper struct {
+	calls atomic.Int32
+}
+
+func (rt *countingRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	rt.calls.Add(1)
+	return nil, errors.New("network must not be used")
+}
+
+// pathRecorderServer answers every request with a valid response for its
+// endpoint and counts requests per path.
+func pathRecorderServer(t *testing.T) (*httptest.Server, func(path string) int32) {
+	t.Helper()
+	var mu sync.Mutex
+	counts := map[string]int32{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		counts[r.URL.Path]++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/decide":
+			_, _ = w.Write([]byte(`{"flags":{"beta":true}}`))
+		case "/api/db/schema-snapshot":
+			_, _ = w.Write([]byte(dbSchemaPushAck()))
+		default:
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server, func(path string) int32 {
+		mu.Lock()
+		defer mu.Unlock()
+		return counts[path]
+	}
+}
+
+func TestDisabledClientIsInertWithoutKeys(t *testing.T) {
+	transport := &countingRoundTripper{}
+	client, err := NewClient(Config{Disabled: true, HTTPClient: &http.Client{Transport: transport}})
+	if err != nil {
+		t.Fatalf("Disabled NewClient must not require Host or keys: %v", err)
+	}
+	ctx := context.Background()
+
+	if err := client.Capture(ctx, Event{Event: "signup", DistinctID: "u1"}); err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+	if err := client.Capture(ctx, Event{}); err != nil {
+		t.Fatalf("disabled Capture must be a no-op even for invalid events: %v", err)
+	}
+	if err := client.Identify(ctx, "u1", "anon", nil, nil); err != nil {
+		t.Fatalf("Identify: %v", err)
+	}
+	if err := client.GroupIdentify(ctx, "u1", "org", nil); err != nil {
+		t.Fatalf("GroupIdentify: %v", err)
+	}
+	spanCtx, span := client.StartSpan(ctx, "work")
+	if SpanIDFromContext(spanCtx) != span.SpanID() || span.TraceID() == "" {
+		t.Fatal("disabled StartSpan must still propagate context IDs")
+	}
+	span.End()
+	if err := client.RecordDBQuery(spanCtx, DBQuery{System: "postgresql", Statement: "SELECT 1"}); err != nil {
+		t.Fatalf("RecordDBQuery: %v", err)
+	}
+	if err := client.Log(spanCtx, "error", "boom", nil); err != nil {
+		t.Fatalf("Log: %v", err)
+	}
+	if !client.IsFeatureEnabled(ctx, "u1", "", "beta", true) || client.IsFeatureEnabled(ctx, "u1", "", "beta", false) {
+		t.Fatal("IsFeatureEnabled must return the fallback")
+	}
+	if got := client.GetFeatureFlag(ctx, "u1", "", "variant", "control"); got != "control" {
+		t.Fatalf("GetFeatureFlag = %v, want fallback", got)
+	}
+	flags, err := client.EvaluateFlags(ctx, "u1", "")
+	if err != nil || flags == nil || len(flags) != 0 {
+		t.Fatalf("EvaluateFlags = %v, %v; want empty map, nil", flags, err)
+	}
+	if _, err := client.PushDbSchemaSnapshot(ctx, dbSchemaSnapshotFixture()); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("PushDbSchemaSnapshot error = %v, want ErrDisabled", err)
+	}
+	handler := TraceMiddlewareWithClient(client)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/health", nil))
+	if err := client.Flush(ctx); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if err := client.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := client.Close(ctx); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+
+	client.mu.Lock()
+	started, queued := client.workerStarted, len(client.queue)+len(client.spanQueue)+len(client.logQueue)
+	client.mu.Unlock()
+	if started || queued != 0 {
+		t.Fatalf("disabled client started a worker (%v) or queued telemetry (%d)", started, queued)
+	}
+	if calls := transport.calls.Load(); calls != 0 {
+		t.Fatalf("disabled client made %d network calls", calls)
+	}
+}
+
+func TestServerOnlyClientWithoutAPIKey(t *testing.T) {
+	server, count := pathRecorderServer(t)
+	client, err := NewClient(Config{
+		Host:          server.URL,
+		OTLPKey:       "zn_ai_server",
+		FlushInterval: time.Hour,
+		MaxRetries:    1,
+	})
+	if err != nil {
+		t.Fatalf("NewClient with only OTLPKey: %v", err)
+	}
+	defer func() { _ = client.Close(context.Background()) }()
+	ctx := context.Background()
+
+	// Schema snapshot upload works and never starts the flush worker.
+	if _, err := client.PushDbSchemaSnapshot(ctx, dbSchemaSnapshotFixture()); err != nil {
+		t.Fatalf("PushDbSchemaSnapshot: %v", err)
+	}
+	client.mu.Lock()
+	started := client.workerStarted
+	client.mu.Unlock()
+	if started {
+		t.Fatal("schema-only usage must not start the flush worker")
+	}
+
+	// Analytics and flags are clean no-ops.
+	if err := client.Capture(ctx, Event{Event: "signup", DistinctID: "u1"}); err != nil {
+		t.Fatalf("server-only Capture must return nil: %v", err)
+	}
+	if err := client.Identify(ctx, "u1", "", nil, nil); err != nil {
+		t.Fatalf("server-only Identify must return nil: %v", err)
+	}
+	if client.IsFeatureEnabled(ctx, "u1", "", "beta", false) {
+		t.Fatal("server-only IsFeatureEnabled must return the fallback")
+	}
+	if flags, err := client.EvaluateFlags(ctx, "u1", ""); err != nil || len(flags) != 0 {
+		t.Fatalf("server-only EvaluateFlags = %v, %v", flags, err)
+	}
+
+	// OTLP export still works.
+	if err := client.RecordDBQuery(ctx, DBQuery{System: "postgresql", Statement: "SELECT 1"}); err != nil {
+		t.Fatalf("RecordDBQuery: %v", err)
+	}
+	if err := client.Flush(ctx); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	if count("/batch") != 0 || count("/decide") != 0 {
+		t.Fatalf("server-only client used browser endpoints: batch=%d decide=%d", count("/batch"), count("/decide"))
+	}
+	if count("/otlp/v1/traces") != 1 || count("/api/db/schema-snapshot") != 1 {
+		t.Fatalf("expected one OTLP and one schema request: traces=%d schema=%d", count("/otlp/v1/traces"), count("/api/db/schema-snapshot"))
+	}
+}
+
+func TestFlushWorkerStartsLazily(t *testing.T) {
+	server, _, _ := batchRecorderServer(t, nil)
+	client := newTestClient(t, server.URL, nil)
+	client.mu.Lock()
+	started := client.workerStarted
+	client.mu.Unlock()
+	if started {
+		t.Fatal("worker must not start before telemetry is queued")
+	}
+	if err := client.Capture(context.Background(), Event{Event: "e", DistinctID: "u"}); err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+	client.mu.Lock()
+	started = client.workerStarted
+	client.mu.Unlock()
+	if !started {
+		t.Fatal("worker must start on first Capture")
+	}
+	if err := client.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := client.Capture(context.Background(), Event{Event: "e", DistinctID: "u"}); !errors.Is(err, ErrClientClosed) {
+		t.Fatalf("Capture after Close = %v, want ErrClientClosed", err)
+	}
+
+	// A client closed before any telemetry never starts a worker.
+	idle := newTestClient(t, server.URL, nil)
+	if err := idle.Close(context.Background()); err != nil {
+		t.Fatalf("idle Close: %v", err)
+	}
+	idle.mu.Lock()
+	started = idle.workerStarted
+	idle.mu.Unlock()
+	if started {
+		t.Fatal("idle client must not start a worker")
 	}
 }

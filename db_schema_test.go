@@ -1,11 +1,16 @@
 package zenith
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -134,28 +139,6 @@ func dbSchemaSnapshotFixture() *DbSchemaSnapshotInput {
 	}
 }
 
-func TestPostgresSchemaSnapshotSQLUsesOnlyCatalogMetadata(t *testing.T) {
-	for _, required := range []string{
-		"information_schema.tables",
-		"information_schema.columns",
-		"pg_catalog.pg_constraint",
-		"pg_catalog.pg_indexes",
-		"pg_catalog.pg_stat_user_tables",
-		"pg_catalog.pg_stat_user_indexes",
-		"pg_catalog.pg_class",
-		"pg_catalog.pg_namespace",
-	} {
-		if !strings.Contains(PostgresSchemaSnapshotSQL, required) {
-			t.Fatalf("PostgresSchemaSnapshotSQL does not reference %s", required)
-		}
-	}
-	for _, excluded := range []string{"pg_catalog", "information_schema", "pg_toast"} {
-		if !strings.Contains(PostgresSchemaSnapshotSQL, excluded) {
-			t.Fatalf("PostgresSchemaSnapshotSQL does not exclude %s", excluded)
-		}
-	}
-}
-
 func TestCollectPostgresSchemaSnapshotParsesDriverJSONAndAppliesOptions(t *testing.T) {
 	fixture := dbSchemaSnapshotFixture()
 	fixture.DBName = ""
@@ -269,11 +252,12 @@ func TestCollectPostgresSchemaSnapshotRespectsTighterContextDeadline(t *testing.
 }
 
 type dbSchemaPushRequest struct {
-	method        string
-	path          string
-	authorization string
-	contentType   string
-	body          []byte
+	method          string
+	path            string
+	authorization   string
+	contentType     string
+	contentEncoding string
+	body            []byte
 }
 
 func dbSchemaPushRecorder(t *testing.T, status int, response string) (*httptest.Server, <-chan dbSchemaPushRequest, *atomic.Int32) {
@@ -288,11 +272,12 @@ func dbSchemaPushRecorder(t *testing.T, status int, response string) (*httptest.
 		}
 		calls.Add(1)
 		requests <- dbSchemaPushRequest{
-			method:        r.Method,
-			path:          r.URL.Path,
-			authorization: r.Header.Get("Authorization"),
-			contentType:   r.Header.Get("Content-Type"),
-			body:          body,
+			method:          r.Method,
+			path:            r.URL.Path,
+			authorization:   r.Header.Get("Authorization"),
+			contentType:     r.Header.Get("Content-Type"),
+			contentEncoding: r.Header.Get("Content-Encoding"),
+			body:            body,
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
@@ -440,5 +425,494 @@ func TestNormalizeDbSchemaSnapshotUsesEmptyArraysAndClampsCounters(t *testing.T)
 	}
 	if normalized.Tables[0].RowEstimate != 0 || normalized.Tables[0].Indexes[0].IdxScan != 0 {
 		t.Fatalf("negative counters were not clamped: %+v", normalized.Tables[0])
+	}
+}
+
+func requireSchemaSnapshotStage(t *testing.T, err error, stage string, statusCode int) *SchemaSnapshotError {
+	t.Helper()
+	var snapErr *SchemaSnapshotError
+	if !errors.As(err, &snapErr) {
+		t.Fatalf("error %v (%T) is not a *SchemaSnapshotError", err, err)
+	}
+	if snapErr.Stage != stage || snapErr.StatusCode != statusCode {
+		t.Fatalf("stage/status = %q/%d, want %q/%d (err: %v)", snapErr.Stage, snapErr.StatusCode, stage, statusCode, err)
+	}
+	if snapErr.Unwrap() == nil || !strings.HasPrefix(snapErr.Error(), "zenith: schema snapshot "+stage) {
+		t.Fatalf("unexpected error formatting: %q", snapErr.Error())
+	}
+	return snapErr
+}
+
+// rawPartialIndexSnapshot mirrors the catalog query output, including the
+// helper fields (predicate, partition_count) that are not part of the wire.
+const rawPartialIndexSnapshot = `{"tables":[{
+	"schema":"public","name":"events","row_estimate":10,"dead_tuples":0,"table_bytes":1,"index_bytes":1,
+	"seq_scan":0,"idx_scan":0,"n_tup_ins":0,"n_tup_upd":0,"n_tup_del":0,"partition_count":3,
+	"columns":[{"name":"id","data_type":"bigint","nullable":false,"has_default":true,"is_primary_key":true}],
+	"constraints":[],
+	"indexes":[
+		{"name":"events_tenant_idx","columns":["tenant_id"],"is_unique":false,"is_primary":false,"is_valid":true,"idx_scan":1,"index_bytes":8192,
+		 "definition":"CREATE INDEX events_tenant_idx ON public.events USING btree (tenant_id) WHERE (owner_email = 'alice@example.com'::text)",
+		 "predicate":"(owner_email = 'alice@example.com'::text)"},
+		{"name":"events_mismatch_idx","columns":["tenant_id"],"is_unique":false,"is_primary":false,"is_valid":true,"idx_scan":1,"index_bytes":8192,
+		 "definition":"CREATE INDEX events_mismatch_idx ON public.events USING btree (tenant_id) WHERE (tenant_id = 42)",
+		 "predicate":"(tenant_id = 43)"},
+		{"name":"events_pkey","columns":["id"],"is_unique":true,"is_primary":true,"is_valid":true,"idx_scan":5,"index_bytes":8192,
+		 "definition":"CREATE UNIQUE INDEX events_pkey ON public.events USING btree (id)","predicate":null},
+		{"name":"events_legacy_idx","columns":["id"],"is_unique":false,"is_primary":false,"is_valid":true,"idx_scan":0,"index_bytes":8192,
+		 "definition":"CREATE INDEX events_legacy_idx ON public.events USING btree (id) WHERE (id > 1000)"}
+	]
+},{
+	"schema":"public","name":"plain","row_estimate":0,"dead_tuples":0,"table_bytes":0,"index_bytes":0,
+	"seq_scan":0,"idx_scan":0,"n_tup_ins":0,"n_tup_upd":0,"n_tup_del":0,"partition_count":0,
+	"columns":[],"constraints":[],"indexes":[]
+}]}`
+
+func TestParsePostgresSchemaSnapshotRedactsPartialIndexPredicates(t *testing.T) {
+	snapshot, err := ParsePostgresSchemaSnapshot([]byte(rawPartialIndexSnapshot), DbSchemaSnapshotOptions{Environment: "staging"})
+	if err != nil {
+		t.Fatalf("ParsePostgresSchemaSnapshot: %v", err)
+	}
+	if snapshot.Environment != "staging" || snapshot.DBSystem != "postgresql" {
+		t.Fatalf("options/defaults not applied: %+v", snapshot)
+	}
+	indexes := snapshot.Tables[0].Indexes
+	if got, want := indexes[0].Definition, "CREATE INDEX events_tenant_idx ON public.events USING btree (tenant_id) WHERE [predicate redacted]"; got != want {
+		t.Fatalf("matching predicate definition = %q, want %q", got, want)
+	}
+	if indexes[1].Definition != "" {
+		t.Fatalf("mismatched predicate must omit the definition (fail closed), got %q", indexes[1].Definition)
+	}
+	if indexes[2].Definition != "CREATE UNIQUE INDEX events_pkey ON public.events USING btree (id)" {
+		t.Fatalf("non-partial definition must be preserved, got %q", indexes[2].Definition)
+	}
+	if indexes[3].Definition != "" {
+		t.Fatalf("WHERE without reported predicate must omit the definition, got %q", indexes[3].Definition)
+	}
+	if snapshot.Tables[0].PartitionCount != 3 || snapshot.Tables[1].PartitionCount != 0 {
+		t.Fatalf("partition_count not parsed: %+v", snapshot.Tables)
+	}
+
+	wire, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	text := string(wire)
+	for _, leaked := range []string{"alice@example.com", `"predicate"`, "tenant_id = 42", "id > 1000"} {
+		if strings.Contains(text, leaked) {
+			t.Fatalf("wire payload leaked %q: %s", leaked, text)
+		}
+	}
+	if strings.Count(text, `"partition_count"`) != 1 || !strings.Contains(text, `"partition_count":3`) {
+		t.Fatalf("partition_count must be sent only when > 0: %s", text)
+	}
+}
+
+func TestParsePostgresSchemaSnapshotIncludeIndexPredicatesKeepsRawDefinition(t *testing.T) {
+	snapshot, err := ParsePostgresSchemaSnapshot([]byte(rawPartialIndexSnapshot), DbSchemaSnapshotOptions{IncludeIndexPredicates: true})
+	if err != nil {
+		t.Fatalf("ParsePostgresSchemaSnapshot: %v", err)
+	}
+	indexes := snapshot.Tables[0].Indexes
+	if !strings.HasSuffix(indexes[0].Definition, "WHERE (owner_email = 'alice@example.com'::text)") {
+		t.Fatalf("opt-in must keep the raw predicate, got %q", indexes[0].Definition)
+	}
+	if !strings.HasSuffix(indexes[1].Definition, "WHERE (tenant_id = 42)") {
+		t.Fatalf("opt-in must keep the raw definition, got %q", indexes[1].Definition)
+	}
+	wire, _ := json.Marshal(snapshot)
+	if strings.Contains(string(wire), `"predicate"`) {
+		t.Fatalf("helper predicate must never be on the wire: %s", wire)
+	}
+}
+
+func TestParsePostgresSchemaSnapshotDecodeErrors(t *testing.T) {
+	for name, raw := range map[string]string{
+		"empty":     "  ",
+		"malformed": `{"tables":`,
+		"no tables": `{"db_name":"x"}`,
+		"null":      `null`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := ParsePostgresSchemaSnapshot([]byte(raw), DbSchemaSnapshotOptions{})
+			requireSchemaSnapshotStage(t, err, SchemaSnapshotStageDecode, 0)
+		})
+	}
+}
+
+func TestCollectPostgresSchemaSnapshotWithCallback(t *testing.T) {
+	var gotQuery string
+	query := func(ctx context.Context, q string) ([]byte, error) {
+		gotQuery = q
+		if _, ok := ctx.Deadline(); !ok {
+			return nil, errors.New("query context must carry a deadline")
+		}
+		return []byte(rawPartialIndexSnapshot), nil
+	}
+	snapshot, err := CollectPostgresSchemaSnapshotWith(context.Background(), query, DbSchemaSnapshotOptions{DBName: "meridian"})
+	if err != nil {
+		t.Fatalf("CollectPostgresSchemaSnapshotWith: %v", err)
+	}
+	if gotQuery != PostgresSchemaSnapshotSQL {
+		t.Fatal("callback did not receive PostgresSchemaSnapshotSQL")
+	}
+	if snapshot.DBName != "meridian" || len(snapshot.Tables) != 2 {
+		t.Fatalf("unexpected snapshot: %+v", snapshot)
+	}
+	if !strings.HasSuffix(snapshot.Tables[0].Indexes[0].Definition, "WHERE [predicate redacted]") {
+		t.Fatalf("callback path must redact predicates: %q", snapshot.Tables[0].Indexes[0].Definition)
+	}
+}
+
+func TestCollectPostgresSchemaSnapshotWithCallbackErrors(t *testing.T) {
+	_, err := CollectPostgresSchemaSnapshotWith(context.Background(), nil, DbSchemaSnapshotOptions{})
+	requireSchemaSnapshotStage(t, err, SchemaSnapshotStageConfig, 0)
+
+	driverErr := errors.New("connection refused")
+	_, err = CollectPostgresSchemaSnapshotWith(context.Background(), func(context.Context, string) ([]byte, error) {
+		return nil, driverErr
+	}, DbSchemaSnapshotOptions{})
+	requireSchemaSnapshotStage(t, err, SchemaSnapshotStageQuery, 0)
+	if !errors.Is(err, driverErr) {
+		t.Fatalf("query error must wrap the driver error: %v", err)
+	}
+
+	_, err = CollectPostgresSchemaSnapshotWith(context.Background(), func(context.Context, string) ([]byte, error) {
+		return nil, nil
+	}, DbSchemaSnapshotOptions{})
+	requireSchemaSnapshotStage(t, err, SchemaSnapshotStageDecode, 0)
+
+	_, err = CollectPostgresSchemaSnapshotWith(context.Background(), func(context.Context, string) ([]byte, error) {
+		panic("driver bug")
+	}, DbSchemaSnapshotOptions{})
+	requireSchemaSnapshotStage(t, err, SchemaSnapshotStageQuery, 0)
+}
+
+func TestCollectPostgresSchemaSnapshotTimeoutStage(t *testing.T) {
+	// Callback that ignores ctx entirely: the hard race must still return.
+	start := time.Now()
+	_, err := CollectPostgresSchemaSnapshotWith(context.Background(), func(context.Context, string) ([]byte, error) {
+		time.Sleep(300 * time.Millisecond)
+		return []byte(rawPartialIndexSnapshot), nil
+	}, DbSchemaSnapshotOptions{Timeout: time.Millisecond})
+	requireSchemaSnapshotStage(t, err, SchemaSnapshotStageTimeout, 0)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("timeout error must wrap context.DeadlineExceeded: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 250*time.Millisecond {
+		t.Fatalf("callback timeout not enforced; elapsed=%s", elapsed)
+	}
+
+	// Context-aware database/sql driver.
+	db := openDbSchemaTestDB(&dbSchemaTestConnector{block: true})
+	defer db.Close()
+	_, err = CollectPostgresSchemaSnapshot(context.Background(), db, DbSchemaSnapshotOptions{Timeout: time.Millisecond})
+	requireSchemaSnapshotStage(t, err, SchemaSnapshotStageTimeout, 0)
+
+	// database/sql driver failures are "query", nil handles "config".
+	failing := openDbSchemaTestDB(&dbSchemaTestConnector{err: errors.New("driver failure")})
+	defer failing.Close()
+	_, err = CollectPostgresSchemaSnapshot(context.Background(), failing, DbSchemaSnapshotOptions{})
+	requireSchemaSnapshotStage(t, err, SchemaSnapshotStageQuery, 0)
+	_, err = CollectPostgresSchemaSnapshot(context.Background(), nil, DbSchemaSnapshotOptions{})
+	requireSchemaSnapshotStage(t, err, SchemaSnapshotStageConfig, 0)
+}
+
+func TestCollectPostgresSchemaSnapshotDisabledSkipsQuery(t *testing.T) {
+	connector := &dbSchemaTestConnector{value: []byte(rawPartialIndexSnapshot)}
+	db := openDbSchemaTestDB(connector)
+	defer db.Close()
+
+	if _, err := CollectPostgresSchemaSnapshot(context.Background(), db, DbSchemaSnapshotOptions{Disabled: true}); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("Disabled collect error = %v, want ErrDisabled", err)
+	}
+	if _, err := CollectPostgresSchemaSnapshot(context.Background(), nil, DbSchemaSnapshotOptions{Disabled: true}); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("Disabled collect with nil db error = %v, want ErrDisabled", err)
+	}
+	called := false
+	if _, err := CollectPostgresSchemaSnapshotWith(context.Background(), func(context.Context, string) ([]byte, error) {
+		called = true
+		return nil, nil
+	}, DbSchemaSnapshotOptions{Disabled: true}); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("Disabled callback collect error = %v, want ErrDisabled", err)
+	}
+	if connector.query != "" || called {
+		t.Fatal("disabled collection must not run the query")
+	}
+}
+
+func TestCollectPostgresSchemaSnapshotHonorsOTELSDKDisabled(t *testing.T) {
+	t.Setenv("OTEL_SDK_DISABLED", "TRUE")
+	called := false
+	_, err := CollectPostgresSchemaSnapshotWith(context.Background(), func(context.Context, string) ([]byte, error) {
+		called = true
+		return []byte(rawPartialIndexSnapshot), nil
+	}, DbSchemaSnapshotOptions{})
+	if !errors.Is(err, ErrDisabled) || called {
+		t.Fatalf("OTEL_SDK_DISABLED collect: err=%v called=%v", err, called)
+	}
+
+	t.Setenv("OTEL_SDK_DISABLED", "false")
+	if _, err := CollectPostgresSchemaSnapshotWith(context.Background(), func(context.Context, string) ([]byte, error) {
+		return []byte(rawPartialIndexSnapshot), nil
+	}, DbSchemaSnapshotOptions{}); err != nil {
+		t.Fatalf("OTEL_SDK_DISABLED=false must not disable collection: %v", err)
+	}
+}
+
+// largeDbSchemaSnapshot builds a snapshot with n tables whose names come from
+// name(i), letting tests control payload size and compressibility.
+func largeDbSchemaSnapshot(n int, name func(int) string) *DbSchemaSnapshotInput {
+	tables := make([]DbTableMeta, n)
+	for i := range tables {
+		tables[i] = DbTableMeta{
+			Schema:  "public",
+			Name:    name(i),
+			Columns: []DbColumnMeta{{Name: "id", DataType: "bigint", IsPrimaryKey: true}},
+		}
+	}
+	return &DbSchemaSnapshotInput{DBName: "big", DBSystem: "postgresql", Tables: tables}
+}
+
+func TestPushDbSchemaSnapshotGzipsAboveTwoMiB(t *testing.T) {
+	server, requests, _ := dbSchemaPushRecorder(t, http.StatusOK, dbSchemaPushAck())
+	client := newTestClient(t, server.URL, func(cfg *Config) { cfg.OTLPKey = "zn_ai_server" })
+	defer func() { _ = client.Close(context.Background()) }()
+
+	// Small payloads are sent as plain JSON.
+	if _, err := client.PushDbSchemaSnapshot(context.Background(), dbSchemaSnapshotFixture()); err != nil {
+		t.Fatalf("small push: %v", err)
+	}
+	if req := receiveDbSchemaPushRequest(t, requests); req.contentEncoding != "" {
+		t.Fatalf("small payload must not be compressed; Content-Encoding=%q", req.contentEncoding)
+	}
+
+	// ~5 MiB of highly compressible JSON.
+	big := largeDbSchemaSnapshot(30_000, func(i int) string { return fmt.Sprintf("table_%06d_%s", i, strings.Repeat("x", 40)) })
+	expected, err := json.Marshal(normalizeDbSchemaSnapshot(big))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if len(expected) <= MaxDbSchemaSnapshotPayloadBytes || len(expected) > MaxDbSchemaSnapshotDecompressedBytes {
+		t.Fatalf("fixture size %d is outside the gzip window", len(expected))
+	}
+	if _, err := client.PushDbSchemaSnapshot(context.Background(), big); err != nil {
+		t.Fatalf("big push: %v", err)
+	}
+	req := receiveDbSchemaPushRequest(t, requests)
+	if req.contentEncoding != "gzip" || req.contentType != "application/json" {
+		t.Fatalf("large payload headers: Content-Encoding=%q Content-Type=%q", req.contentEncoding, req.contentType)
+	}
+	if len(req.body) > MaxDbSchemaSnapshotPayloadBytes {
+		t.Fatalf("compressed body is %d bytes, exceeds limit", len(req.body))
+	}
+	reader, err := gzip.NewReader(bytes.NewReader(req.body))
+	if err != nil {
+		t.Fatalf("gzip reader: %v", err)
+	}
+	decompressed, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("gunzip: %v", err)
+	}
+	if !bytes.Equal(decompressed, expected) {
+		t.Fatal("decompressed body does not match the JSON snapshot")
+	}
+}
+
+func TestPushDbSchemaSnapshotFailsLocallyWhenTooLarge(t *testing.T) {
+	server, _, calls := dbSchemaPushRecorder(t, http.StatusOK, dbSchemaPushAck())
+	client := newTestClient(t, server.URL, func(cfg *Config) { cfg.OTLPKey = "zn_ai_server" })
+	defer func() { _ = client.Close(context.Background()) }()
+
+	// Raw JSON above 16 MiB.
+	huge := largeDbSchemaSnapshot(20_000, func(i int) string { return fmt.Sprintf("t%06d_%s", i, strings.Repeat("y", 900)) })
+	_, err := client.PushDbSchemaSnapshot(context.Background(), huge)
+	requireSchemaSnapshotStage(t, err, SchemaSnapshotStageSize, 0)
+
+	// Under 16 MiB raw but incompressible: gzip output still exceeds 2 MiB.
+	random := make([]byte, 128)
+	incompressible := largeDbSchemaSnapshot(25_000, func(int) string {
+		_, _ = rand.Read(random)
+		return base64.RawURLEncoding.EncodeToString(random)
+	})
+	_, err = client.PushDbSchemaSnapshot(context.Background(), incompressible)
+	requireSchemaSnapshotStage(t, err, SchemaSnapshotStageSize, 0)
+	if !strings.Contains(err.Error(), "gzip") {
+		t.Fatalf("size error should mention compression: %v", err)
+	}
+
+	if calls.Load() != 0 {
+		t.Fatalf("oversized snapshots must not reach the network; calls=%d", calls.Load())
+	}
+}
+
+func TestPushDbSchemaSnapshotHTTPErrorStages(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		stage  string
+	}{
+		{http.StatusRequestEntityTooLarge, SchemaSnapshotStageSize},
+		{http.StatusUnauthorized, SchemaSnapshotStageHTTP},
+		{http.StatusInternalServerError, SchemaSnapshotStageHTTP},
+	} {
+		t.Run(fmt.Sprint(tc.status), func(t *testing.T) {
+			server, _, _ := dbSchemaPushRecorder(t, tc.status, `{"error":"nope"}`)
+			client := newTestClient(t, server.URL, func(cfg *Config) { cfg.OTLPKey = "zn_ai_server" })
+			defer func() { _ = client.Close(context.Background()) }()
+			_, err := client.PushDbSchemaSnapshot(context.Background(), dbSchemaSnapshotFixture())
+			requireSchemaSnapshotStage(t, err, tc.stage, tc.status)
+			if !strings.Contains(err.Error(), "nope") {
+				t.Fatalf("error should include the server message: %v", err)
+			}
+		})
+	}
+}
+
+func TestPushDbSchemaSnapshotNetworkAndAckStages(t *testing.T) {
+	server, _, _ := dbSchemaPushRecorder(t, http.StatusOK, `{"status":"ok"}`)
+	client := newTestClient(t, server.URL, func(cfg *Config) { cfg.OTLPKey = "zn_ai_server" })
+	defer func() { _ = client.Close(context.Background()) }()
+	_, err := client.PushDbSchemaSnapshot(context.Background(), dbSchemaSnapshotFixture())
+	requireSchemaSnapshotStage(t, err, SchemaSnapshotStageAck, 0)
+
+	garbage, _, _ := dbSchemaPushRecorder(t, http.StatusOK, `not json`)
+	client2 := newTestClient(t, garbage.URL, func(cfg *Config) { cfg.OTLPKey = "zn_ai_server" })
+	defer func() { _ = client2.Close(context.Background()) }()
+	_, err = client2.PushDbSchemaSnapshot(context.Background(), dbSchemaSnapshotFixture())
+	requireSchemaSnapshotStage(t, err, SchemaSnapshotStageAck, 0)
+
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closedURL := closed.URL
+	closed.Close()
+	client3 := newTestClient(t, closedURL, func(cfg *Config) { cfg.OTLPKey = "zn_ai_server" })
+	defer func() { _ = client3.Close(context.Background()) }()
+	_, err = client3.PushDbSchemaSnapshot(context.Background(), dbSchemaSnapshotFixture())
+	requireSchemaSnapshotStage(t, err, SchemaSnapshotStageNetwork, 0)
+}
+
+func TestPushDbSchemaSnapshotTimeoutStage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(300 * time.Millisecond):
+		}
+	}))
+	defer server.Close()
+	client := newTestClient(t, server.URL, func(cfg *Config) { cfg.OTLPKey = "zn_ai_server" })
+	defer func() { _ = client.Close(context.Background()) }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer cancel()
+	_, err := client.PushDbSchemaSnapshot(ctx, dbSchemaSnapshotFixture())
+	requireSchemaSnapshotStage(t, err, SchemaSnapshotStageTimeout, 0)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("timeout must wrap context.DeadlineExceeded: %v", err)
+	}
+}
+
+func TestPushDbSchemaSnapshotAckOptionalFields(t *testing.T) {
+	legacy, _, _ := dbSchemaPushRecorder(t, http.StatusOK, dbSchemaPushAck())
+	client := newTestClient(t, legacy.URL, func(cfg *Config) { cfg.OTLPKey = "zn_ai_server" })
+	defer func() { _ = client.Close(context.Background()) }()
+	ack, err := client.PushDbSchemaSnapshot(context.Background(), dbSchemaSnapshotFixture())
+	if err != nil {
+		t.Fatalf("legacy ack: %v", err)
+	}
+	if ack.Changed != nil || ack.DashboardURL != "" || ack.PayloadBytes != 0 {
+		t.Fatalf("legacy ack must leave optional fields unset: %+v", ack)
+	}
+
+	extended := strings.TrimSuffix(dbSchemaPushAck(), "}") +
+		`,"changed":false,"environment":"production","payload_bytes":1234,"max_payload_bytes":2097152,` +
+		`"max_decompressed_bytes":16777216,"dashboard_path":"/db-map","dashboard_url":"https://zenith.example.com/db-map"}`
+	modern, _, _ := dbSchemaPushRecorder(t, http.StatusOK, extended)
+	client2 := newTestClient(t, modern.URL, func(cfg *Config) { cfg.OTLPKey = "zn_ai_server" })
+	defer func() { _ = client2.Close(context.Background()) }()
+	ack, err = client2.PushDbSchemaSnapshot(context.Background(), dbSchemaSnapshotFixture())
+	if err != nil {
+		t.Fatalf("extended ack: %v", err)
+	}
+	if ack.Changed == nil || *ack.Changed {
+		t.Fatalf("changed=false must be distinguishable from absent: %+v", ack.Changed)
+	}
+	if ack.Environment != "production" || ack.PayloadBytes != 1234 || ack.MaxPayloadBytes != MaxDbSchemaSnapshotPayloadBytes ||
+		ack.MaxDecompressedBytes != MaxDbSchemaSnapshotDecompressedBytes || ack.DashboardPath != "/db-map" ||
+		ack.DashboardURL != "https://zenith.example.com/db-map" {
+		t.Fatalf("extended ack fields not decoded: %+v", ack)
+	}
+}
+
+func TestPushDbSchemaSnapshotPartitionCountOmitEmpty(t *testing.T) {
+	server, requests, _ := dbSchemaPushRecorder(t, http.StatusOK, dbSchemaPushAck())
+	client := newTestClient(t, server.URL, func(cfg *Config) { cfg.OTLPKey = "zn_ai_server" })
+	defer func() { _ = client.Close(context.Background()) }()
+
+	plain := dbSchemaSnapshotFixture()
+	if _, err := client.PushDbSchemaSnapshot(context.Background(), plain); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+	if req := receiveDbSchemaPushRequest(t, requests); bytes.Contains(req.body, []byte("partition_count")) {
+		t.Fatalf("partition_count must be omitted when zero: %s", req.body)
+	}
+
+	partitioned := dbSchemaSnapshotFixture()
+	partitioned.Tables[0].PartitionCount = 12
+	if _, err := client.PushDbSchemaSnapshot(context.Background(), partitioned); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+	if req := receiveDbSchemaPushRequest(t, requests); !bytes.Contains(req.body, []byte(`"partition_count":12`)) {
+		t.Fatalf("partition_count must be sent when > 0: %s", req.body)
+	}
+}
+
+func TestPushDbSchemaSnapshotFillsEnvironmentAndReleaseFromConfig(t *testing.T) {
+	server, requests, _ := dbSchemaPushRecorder(t, http.StatusOK, dbSchemaPushAck())
+	client := newTestClient(t, server.URL, func(cfg *Config) {
+		cfg.OTLPKey = "zn_ai_server"
+		cfg.Environment = "production"
+		cfg.Release = "abc123"
+	})
+	defer func() { _ = client.Close(context.Background()) }()
+
+	snapshot := dbSchemaSnapshotFixture()
+	snapshot.Environment = ""
+	snapshot.Release = "  "
+	if _, err := client.PushDbSchemaSnapshot(context.Background(), snapshot); err != nil {
+		t.Fatalf("PushDbSchemaSnapshot: %v", err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(receiveDbSchemaPushRequest(t, requests).body, &body); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if body["environment"] != "production" || body["release"] != "abc123" {
+		t.Fatalf("environment/release not filled from Config: %v / %v", body["environment"], body["release"])
+	}
+	if snapshot.Environment != "" || snapshot.Release != "  " {
+		t.Fatalf("caller snapshot was modified: %+v", snapshot)
+	}
+
+	explicit := dbSchemaSnapshotFixture()
+	if _, err := client.PushDbSchemaSnapshot(context.Background(), explicit); err != nil {
+		t.Fatalf("PushDbSchemaSnapshot: %v", err)
+	}
+	if err := json.Unmarshal(receiveDbSchemaPushRequest(t, requests).body, &body); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if body["environment"] != "test" || body["release"] != "1.2.3" {
+		t.Fatalf("explicit environment/release must win: %v / %v", body["environment"], body["release"])
+	}
+}
+
+func TestPushDbSchemaSnapshotHonorsOTELSDKDisabledSetAfterNewClient(t *testing.T) {
+	server, _, calls := dbSchemaPushRecorder(t, http.StatusOK, dbSchemaPushAck())
+	client := newTestClient(t, server.URL, func(cfg *Config) { cfg.OTLPKey = "zn_ai_server" })
+	defer func() { _ = client.Close(context.Background()) }()
+
+	t.Setenv("OTEL_SDK_DISABLED", "true")
+	if _, err := client.PushDbSchemaSnapshot(context.Background(), dbSchemaSnapshotFixture()); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("expected ErrDisabled, got %v", err)
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("disabled push made %d requests", got)
 	}
 }

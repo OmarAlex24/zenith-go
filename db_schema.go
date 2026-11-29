@@ -2,6 +2,7 @@ package zenith
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -9,212 +10,104 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 )
-
-// PostgresSchemaSnapshotSQL reads only PostgreSQL catalog metadata. It never
-// reads rows from user tables and returns one JSON object in a snapshot column.
-const PostgresSchemaSnapshotSQL = `WITH user_tables AS (
-    SELECT
-        n.nspname::text AS schema_name,
-        cls.relname::text AS table_name,
-        cls.oid AS table_oid
-    FROM pg_catalog.pg_class cls
-    JOIN pg_catalog.pg_namespace n ON n.oid = cls.relnamespace
-    JOIN information_schema.tables ist
-      ON ist.table_schema = n.nspname
-     AND ist.table_name = cls.relname
-    WHERE cls.relkind IN ('r', 'p')
-      AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
-      AND n.nspname NOT LIKE 'pg\_toast%' ESCAPE '\'
-      AND ist.table_type = 'BASE TABLE'
-),
-primary_key_columns AS (
-    SELECT
-        con.conrelid AS table_oid,
-        att.attname::text AS column_name
-    FROM pg_catalog.pg_constraint con
-    JOIN LATERAL unnest(con.conkey) AS key_columns(attnum) ON TRUE
-    JOIN pg_catalog.pg_attribute att
-      ON att.attrelid = con.conrelid
-     AND att.attnum = key_columns.attnum
-    WHERE con.contype = 'p'
-),
-columns_meta AS (
-    SELECT
-        ut.table_oid,
-        jsonb_agg(
-            jsonb_build_object(
-                'name', col.column_name,
-                'data_type', CASE WHEN col.data_type = 'USER-DEFINED' THEN col.udt_name ELSE col.data_type END,
-                'nullable', col.is_nullable = 'YES',
-                'has_default', col.column_default IS NOT NULL,
-                'is_primary_key', pk.column_name IS NOT NULL
-            )
-            ORDER BY col.ordinal_position
-        ) AS columns_json
-    FROM user_tables ut
-    JOIN information_schema.columns col
-      ON col.table_schema = ut.schema_name
-     AND col.table_name = ut.table_name
-    LEFT JOIN primary_key_columns pk
-      ON pk.table_oid = ut.table_oid
-     AND pk.column_name = col.column_name
-    GROUP BY ut.table_oid
-),
-local_constraint_columns AS (
-    SELECT
-        con.oid AS constraint_oid,
-        array_agg(att.attname::text ORDER BY key_columns.ord) FILTER (WHERE att.attname IS NOT NULL) AS columns
-    FROM pg_catalog.pg_constraint con
-    LEFT JOIN LATERAL generate_series(1, COALESCE(array_length(con.conkey, 1), 0)) AS key_columns(ord) ON TRUE
-    LEFT JOIN pg_catalog.pg_attribute att
-      ON att.attrelid = con.conrelid
-     AND att.attnum = con.conkey[key_columns.ord]
-    GROUP BY con.oid
-),
-ref_constraint_columns AS (
-    SELECT
-        con.oid AS constraint_oid,
-        array_agg(att.attname::text ORDER BY key_columns.ord) FILTER (WHERE att.attname IS NOT NULL) AS columns
-    FROM pg_catalog.pg_constraint con
-    LEFT JOIN LATERAL generate_series(1, COALESCE(array_length(con.confkey, 1), 0)) AS key_columns(ord) ON TRUE
-    LEFT JOIN pg_catalog.pg_attribute att
-      ON att.attrelid = con.confrelid
-     AND att.attnum = con.confkey[key_columns.ord]
-    GROUP BY con.oid
-),
-constraints_meta AS (
-    SELECT
-        ut.table_oid,
-        jsonb_agg(
-            jsonb_build_object(
-                'name', con.conname,
-                'kind', CASE con.contype
-                    WHEN 'p' THEN 'primary_key'
-                    WHEN 'f' THEN 'foreign_key'
-                    WHEN 'u' THEN 'unique'
-                    WHEN 'c' THEN 'check'
-                END,
-                'columns', COALESCE(to_jsonb(lcc.columns), '[]'::jsonb),
-                'ref_schema', ref_ns.nspname,
-                'ref_table', ref_cls.relname,
-                'ref_columns', COALESCE(to_jsonb(rcc.columns), '[]'::jsonb)
-            )
-            ORDER BY con.conname
-        ) AS constraints_json
-    FROM user_tables ut
-    JOIN pg_catalog.pg_constraint con ON con.conrelid = ut.table_oid
-    LEFT JOIN pg_catalog.pg_class ref_cls ON ref_cls.oid = con.confrelid
-    LEFT JOIN pg_catalog.pg_namespace ref_ns ON ref_ns.oid = ref_cls.relnamespace
-    LEFT JOIN local_constraint_columns lcc ON lcc.constraint_oid = con.oid
-    LEFT JOIN ref_constraint_columns rcc ON rcc.constraint_oid = con.oid
-    WHERE con.contype IN ('p', 'f', 'u', 'c')
-    GROUP BY ut.table_oid
-),
-index_columns AS (
-    SELECT
-        idx.indexrelid,
-        array_agg(att.attname::text ORDER BY key_columns.ord) FILTER (WHERE att.attname IS NOT NULL) AS columns
-    FROM pg_catalog.pg_index idx
-    LEFT JOIN LATERAL generate_series(0, idx.indnatts - 1) AS key_columns(ord) ON TRUE
-    LEFT JOIN pg_catalog.pg_attribute att
-      ON att.attrelid = idx.indrelid
-     AND att.attnum = idx.indkey[key_columns.ord]
-    GROUP BY idx.indexrelid
-),
-index_objects AS (
-    SELECT
-        ut.table_oid,
-        idxcls.relname::text AS index_name,
-        pg_catalog.pg_relation_size(idx.indexrelid)::bigint AS index_bytes,
-        jsonb_build_object(
-            'name', idxcls.relname,
-            'columns', COALESCE(to_jsonb(ic.columns), '[]'::jsonb),
-            'is_unique', idx.indisunique,
-            'is_primary', idx.indisprimary,
-            'is_valid', idx.indisvalid,
-            'idx_scan', COALESCE(sui.idx_scan, 0),
-            'index_bytes', pg_catalog.pg_relation_size(idx.indexrelid)::bigint,
-            'definition', pgi.indexdef
-        ) AS index_json
-    FROM user_tables ut
-    JOIN pg_catalog.pg_index idx ON idx.indrelid = ut.table_oid
-    JOIN pg_catalog.pg_class idxcls ON idxcls.oid = idx.indexrelid
-    JOIN pg_catalog.pg_indexes pgi
-      ON pgi.schemaname = ut.schema_name
-     AND pgi.tablename = ut.table_name
-     AND pgi.indexname = idxcls.relname
-    LEFT JOIN pg_catalog.pg_stat_user_indexes sui ON sui.indexrelid = idx.indexrelid
-    LEFT JOIN index_columns ic ON ic.indexrelid = idx.indexrelid
-),
-indexes_meta AS (
-    SELECT
-        table_oid,
-        jsonb_agg(index_json ORDER BY index_name) AS indexes_json,
-        COALESCE(sum(index_bytes), 0)::bigint AS total_index_bytes
-    FROM index_objects
-    GROUP BY table_oid
-),
-table_objects AS (
-    SELECT
-        ut.schema_name,
-        ut.table_name,
-        COALESCE(st.n_live_tup, 0)::bigint AS row_estimate,
-        COALESCE(st.n_dead_tup, 0)::bigint AS dead_tuples,
-        pg_catalog.pg_relation_size(ut.table_oid)::bigint AS table_bytes,
-        COALESCE(im.total_index_bytes, 0)::bigint AS index_bytes,
-        COALESCE(st.seq_scan, 0)::bigint AS seq_scan,
-        COALESCE(st.idx_scan, 0)::bigint AS idx_scan,
-        COALESCE(st.n_tup_ins, 0)::bigint AS n_tup_ins,
-        COALESCE(st.n_tup_upd, 0)::bigint AS n_tup_upd,
-        COALESCE(st.n_tup_del, 0)::bigint AS n_tup_del,
-        CASE
-            WHEN st.last_autovacuum IS NULL THEN NULL
-            ELSE floor(EXTRACT(EPOCH FROM st.last_autovacuum) * 1000)::bigint
-        END AS last_autovacuum_ms,
-        COALESCE(cm.columns_json, '[]'::jsonb) AS columns_json,
-        COALESCE(constraint_meta.constraints_json, '[]'::jsonb) AS constraints_json,
-        COALESCE(im.indexes_json, '[]'::jsonb) AS indexes_json
-    FROM user_tables ut
-    LEFT JOIN pg_catalog.pg_stat_user_tables st ON st.relid = ut.table_oid
-    LEFT JOIN columns_meta cm ON cm.table_oid = ut.table_oid
-    LEFT JOIN constraints_meta constraint_meta ON constraint_meta.table_oid = ut.table_oid
-    LEFT JOIN indexes_meta im ON im.table_oid = ut.table_oid
-)
-SELECT jsonb_build_object(
-    'tables', COALESCE(
-        jsonb_agg(
-            jsonb_build_object(
-                'schema', schema_name,
-                'name', table_name,
-                'row_estimate', row_estimate,
-                'dead_tuples', dead_tuples,
-                'table_bytes', table_bytes,
-                'index_bytes', index_bytes,
-                'seq_scan', seq_scan,
-                'idx_scan', idx_scan,
-                'n_tup_ins', n_tup_ins,
-                'n_tup_upd', n_tup_upd,
-                'n_tup_del', n_tup_del,
-                'last_autovacuum_ms', last_autovacuum_ms,
-                'columns', columns_json,
-                'constraints', constraints_json,
-                'indexes', indexes_json
-            )
-            ORDER BY schema_name, table_name
-        ),
-        '[]'::jsonb
-    )
-) AS snapshot
-FROM table_objects`
 
 const (
 	defaultDbSchemaSnapshotTimeout = 8 * time.Second
 	minDbSchemaSnapshotTimeout     = 100 * time.Millisecond
 	maxDbSchemaSnapshotTimeout     = 10 * time.Second
+
+	// MaxDbSchemaSnapshotPayloadBytes is the largest request body accepted by
+	// POST /api/db/schema-snapshot (2 MiB). Encoded JSON at or below this size
+	// is sent uncompressed; larger JSON is gzip-compressed and must still fit.
+	MaxDbSchemaSnapshotPayloadBytes = 2_097_152
+	// MaxDbSchemaSnapshotDecompressedBytes is the largest uncompressed JSON
+	// snapshot the SDK will send (16 MiB), matching the server's gzip
+	// decompression ceiling.
+	MaxDbSchemaSnapshotDecompressedBytes = 16_777_216
+
+	redactedIndexPredicate = "[predicate redacted]"
 )
+
+// ErrDisabled is returned when schema snapshot work is switched off:
+// collection (package-level, so it cannot see a Client) returns it for
+// DbSchemaSnapshotOptions.Disabled or OTEL_SDK_DISABLED=true; Client.
+// PushDbSchemaSnapshot returns it for Config.Disabled or OTEL_SDK_DISABLED=true.
+// To gate both steps with one switch, set DbSchemaSnapshotOptions.Disabled from
+// the same flag you pass as Config.Disabled.
+var ErrDisabled = errors.New("zenith: disabled")
+
+// Schema snapshot failure stages reported by SchemaSnapshotError.Stage.
+const (
+	// SchemaSnapshotStageConfig: missing handle, OTLPKey, endpoint, or input.
+	SchemaSnapshotStageConfig = "config"
+	// SchemaSnapshotStageQuery: the catalog query failed in the driver.
+	SchemaSnapshotStageQuery = "query"
+	// SchemaSnapshotStageTimeout: the collection or upload deadline elapsed or
+	// ctx was canceled. Err wraps context.DeadlineExceeded/context.Canceled.
+	SchemaSnapshotStageTimeout = "timeout"
+	// SchemaSnapshotStageDecode: the query result was NULL, empty, or not a
+	// valid snapshot JSON document.
+	SchemaSnapshotStageDecode = "decode"
+	// SchemaSnapshotStageEncode: JSON marshaling or gzip compression failed.
+	SchemaSnapshotStageEncode = "encode"
+	// SchemaSnapshotStageSize: the payload exceeds the local size limits (no
+	// request is made) or the server answered HTTP 413 (StatusCode is set).
+	SchemaSnapshotStageSize = "size"
+	// SchemaSnapshotStageNetwork: the HTTP request failed before a response.
+	SchemaSnapshotStageNetwork = "network"
+	// SchemaSnapshotStageHTTP: the server answered a non-2xx status other than
+	// 413, for example 401 for a wrong OTLPKey. StatusCode is set.
+	SchemaSnapshotStageHTTP = "http"
+	// SchemaSnapshotStageAck: the 2xx response body was not a valid ack.
+	SchemaSnapshotStageAck = "ack"
+)
+
+// SchemaSnapshotError describes a schema snapshot collection or upload
+// failure. Use errors.As to inspect Stage and StatusCode instead of matching
+// on error text:
+//
+//	var snapErr *zenith.SchemaSnapshotError
+//	if errors.As(err, &snapErr) && snapErr.Stage == zenith.SchemaSnapshotStageHTTP && snapErr.StatusCode == 401 {
+//		// wrong OTLPKey
+//	}
+type SchemaSnapshotError struct {
+	// Stage is one of the SchemaSnapshotStage* constants.
+	Stage string
+	// StatusCode is the HTTP status for the "http" stage and for server-side
+	// "size" (413) failures; zero otherwise.
+	StatusCode int
+	// Err is the underlying cause.
+	Err error
+}
+
+func (e *SchemaSnapshotError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
+	message := "unknown error"
+	if e.Err != nil {
+		message = e.Err.Error()
+	}
+	if e.StatusCode != 0 {
+		return fmt.Sprintf("zenith: schema snapshot %s error (HTTP %d): %s", e.Stage, e.StatusCode, message)
+	}
+	return fmt.Sprintf("zenith: schema snapshot %s error: %s", e.Stage, message)
+}
+
+func (e *SchemaSnapshotError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+func schemaSnapshotError(stage string, statusCode int, err error) *SchemaSnapshotError {
+	return &SchemaSnapshotError{Stage: stage, StatusCode: statusCode, Err: err}
+}
 
 // DbColumnMeta matches the Phase 8 database schema wire contract.
 type DbColumnMeta struct {
@@ -236,6 +129,10 @@ type DbConstraintMeta struct {
 }
 
 // DbIndexMeta matches the Phase 8 database schema wire contract.
+//
+// When produced by ParsePostgresSchemaSnapshot, Definition has partial-index
+// WHERE predicates replaced by "[predicate redacted]" (or is omitted when the
+// predicate cannot be located) unless IncludeIndexPredicates is set.
 type DbIndexMeta struct {
 	Name       string   `json:"name"`
 	Columns    []string `json:"columns"`
@@ -249,21 +146,26 @@ type DbIndexMeta struct {
 
 // DbTableMeta matches the Phase 8 database schema wire contract.
 type DbTableMeta struct {
-	Schema           string             `json:"schema"`
-	Name             string             `json:"name"`
-	RowEstimate      int64              `json:"row_estimate"`
-	DeadTuples       int64              `json:"dead_tuples"`
-	TableBytes       int64              `json:"table_bytes"`
-	IndexBytes       int64              `json:"index_bytes"`
-	SeqScan          int64              `json:"seq_scan"`
-	IdxScan          int64              `json:"idx_scan"`
-	NTupIns          int64              `json:"n_tup_ins"`
-	NTupUpd          int64              `json:"n_tup_upd"`
-	NTupDel          int64              `json:"n_tup_del"`
-	LastAutovacuumMS int64              `json:"last_autovacuum_ms,omitempty"`
-	Columns          []DbColumnMeta     `json:"columns"`
-	Constraints      []DbConstraintMeta `json:"constraints"`
-	Indexes          []DbIndexMeta      `json:"indexes"`
+	Schema           string `json:"schema"`
+	Name             string `json:"name"`
+	RowEstimate      int64  `json:"row_estimate"`
+	DeadTuples       int64  `json:"dead_tuples"`
+	TableBytes       int64  `json:"table_bytes"`
+	IndexBytes       int64  `json:"index_bytes"`
+	SeqScan          int64  `json:"seq_scan"`
+	IdxScan          int64  `json:"idx_scan"`
+	NTupIns          int64  `json:"n_tup_ins"`
+	NTupUpd          int64  `json:"n_tup_upd"`
+	NTupDel          int64  `json:"n_tup_del"`
+	LastAutovacuumMS int64  `json:"last_autovacuum_ms,omitempty"`
+	// PartitionCount is the number of descendant relations (native partitions
+	// at any depth, inheritance children, TimescaleDB chunks) whose statistics
+	// were rolled into this table. It is only sent when greater than zero so
+	// plain schemas stay compatible with servers that predate the field.
+	PartitionCount int64              `json:"partition_count,omitempty"`
+	Columns        []DbColumnMeta     `json:"columns"`
+	Constraints    []DbConstraintMeta `json:"constraints"`
+	Indexes        []DbIndexMeta      `json:"indexes"`
 }
 
 // DbSchemaSnapshotInput is the payload accepted by POST /api/db/schema-snapshot.
@@ -276,16 +178,30 @@ type DbSchemaSnapshotInput struct {
 	Tables       []DbTableMeta `json:"tables"`
 }
 
-// DbSchemaSnapshotOptions configures CollectPostgresSchemaSnapshot.
+// DbSchemaSnapshotOptions configures CollectPostgresSchemaSnapshot,
+// CollectPostgresSchemaSnapshotWith, and ParsePostgresSchemaSnapshot.
 type DbSchemaSnapshotOptions struct {
 	DBName       string
 	Environment  string
 	Release      string
 	CapturedAtMS int64
-	Timeout      time.Duration
+	// Timeout bounds the catalog query. Zero uses 8 seconds; values are
+	// clamped to [100ms, 10s].
+	Timeout time.Duration
+	// Disabled makes collection return ErrDisabled without running the query,
+	// for example in local development or CI.
+	Disabled bool
+	// IncludeIndexPredicates keeps the raw pg_get_indexdef output for partial
+	// indexes. By default the WHERE predicate is replaced with
+	// "[predicate redacted]" because it may contain literals such as IDs or
+	// email addresses.
+	IncludeIndexPredicates bool
 }
 
 // DbSchemaSnapshotAck is returned by POST /api/db/schema-snapshot.
+//
+// Fields after RetainedSnapshots are optional: servers that predate them omit
+// them, leaving the zero value (Changed is nil when absent).
 type DbSchemaSnapshotAck struct {
 	Status            string `json:"status"`
 	ProjectID         string `json:"project_id"`
@@ -296,6 +212,35 @@ type DbSchemaSnapshotAck struct {
 	SchemaHash        string `json:"schema_hash"`
 	TableCount        int    `json:"table_count"`
 	RetainedSnapshots int    `json:"retained_snapshots"`
+
+	// Changed reports whether the schema hash differs from the previous
+	// snapshot. Nil when the server did not report it.
+	Changed              *bool  `json:"changed,omitempty"`
+	Environment          string `json:"environment,omitempty"`
+	PayloadBytes         int64  `json:"payload_bytes,omitempty"`
+	MaxPayloadBytes      int64  `json:"max_payload_bytes,omitempty"`
+	MaxDecompressedBytes int64  `json:"max_decompressed_bytes,omitempty"`
+	DashboardPath        string `json:"dashboard_path,omitempty"`
+	DashboardURL         string `json:"dashboard_url,omitempty"`
+}
+
+// SchemaQueryFunc runs query (PostgresSchemaSnapshotSQL) and returns the
+// single "snapshot" JSON column of the single result row. It lets drivers
+// other than database/sql (for example pgx/pgxpool) feed
+// CollectPostgresSchemaSnapshotWith without an adapter:
+//
+//	query := func(ctx context.Context, q string) ([]byte, error) {
+//		var b []byte
+//		err := pool.QueryRow(ctx, q).Scan(&b)
+//		return b, err
+//	}
+//	snapshot, err := zenith.CollectPostgresSchemaSnapshotWith(ctx, query, zenith.DbSchemaSnapshotOptions{})
+type SchemaQueryFunc func(ctx context.Context, query string) ([]byte, error)
+
+// otelSDKDisabled reports whether OTEL_SDK_DISABLED is "true"
+// (case-insensitive), per the OpenTelemetry SDK environment specification.
+func otelSDKDisabled() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("OTEL_SDK_DISABLED")), "true")
 }
 
 func clampDbSchemaSnapshotTimeout(timeout time.Duration) time.Duration {
@@ -323,12 +268,12 @@ func dbSchemaJSONBytes(raw any) ([]byte, error) {
 	case nil:
 		return nil, errors.New("schema snapshot column was NULL")
 	case json.RawMessage:
-		if len(value) == 0 {
+		if len(bytes.TrimSpace(value)) == 0 {
 			return nil, errors.New("schema snapshot column was empty")
 		}
 		return value, nil
 	case []byte:
-		if len(value) == 0 {
+		if len(bytes.TrimSpace(value)) == 0 {
 			return nil, errors.New("schema snapshot column was empty")
 		}
 		return value, nil
@@ -342,14 +287,87 @@ func dbSchemaJSONBytes(raw any) ([]byte, error) {
 	}
 }
 
-// CollectPostgresSchemaSnapshot collects PostgreSQL catalog metadata using db.
-// The query is metadata-only and bounded to at most ten seconds. It returns an
-// error instead of panicking for nil handles, malformed driver values, or
+// CollectPostgresSchemaSnapshot collects PostgreSQL catalog metadata using a
+// database/sql handle. It is a convenience wrapper around
+// CollectPostgresSchemaSnapshotWith; pgx/pgxpool users can pass a
+// SchemaQueryFunc to that function instead of opening a database/sql adapter.
+//
+// The query is metadata-only and bounded to opts.Timeout (at most ten
+// seconds). Errors are *SchemaSnapshotError values (or ErrDisabled); the
+// function never panics for nil handles, malformed driver values, or
 // cancellation.
 func CollectPostgresSchemaSnapshot(ctx context.Context, db *sql.DB, opts DbSchemaSnapshotOptions) (*DbSchemaSnapshotInput, error) {
-	if db == nil {
-		return nil, errors.New("zenith: db is required for schema snapshot collection")
+	if opts.Disabled || otelSDKDisabled() {
+		return nil, ErrDisabled
 	}
+	if db == nil {
+		return nil, schemaSnapshotError(SchemaSnapshotStageConfig, 0, errors.New("db is required for schema snapshot collection"))
+	}
+	return collectPostgresSchemaSnapshot(ctx, opts, func(queryCtx context.Context) (any, error) {
+		var raw any
+		err := db.QueryRowContext(queryCtx, PostgresSchemaSnapshotSQL).Scan(&raw)
+		return raw, err
+	})
+}
+
+// CollectPostgresSchemaSnapshotWith collects PostgreSQL catalog metadata by
+// running PostgresSchemaSnapshotSQL through query, then parses it with
+// ParsePostgresSchemaSnapshot. With pgxpool:
+//
+//	snapshot, err := zenith.CollectPostgresSchemaSnapshotWith(ctx,
+//		func(ctx context.Context, q string) ([]byte, error) {
+//			var b []byte
+//			err := pool.QueryRow(ctx, q).Scan(&b)
+//			return b, err
+//		},
+//		zenith.DbSchemaSnapshotOptions{Environment: "production"},
+//	)
+//
+// Timeouts: the call always returns within opts.Timeout (clamped to at most
+// ten seconds) with a "timeout" stage error. With ctx-aware drivers such as
+// pgx, cancellation also reaches PostgreSQL and stops the query server-side.
+// Drivers that ignore ctx keep the query running on the server until it
+// finishes; for those, run the query inside a read-only transaction that first
+// executes SET LOCAL statement_timeout (and lock_timeout, because
+// pg_relation_size briefly locks each relation) so PostgreSQL enforces the
+// bound itself:
+//
+//	func(ctx context.Context, q string) ([]byte, error) {
+//		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+//		if err != nil {
+//			return nil, err
+//		}
+//		defer tx.Rollback()
+//		if _, err := tx.ExecContext(ctx, "SET LOCAL statement_timeout = '7s'"); err != nil {
+//			return nil, err
+//		}
+//		if _, err := tx.ExecContext(ctx, "SET LOCAL lock_timeout = '2s'"); err != nil {
+//			return nil, err
+//		}
+//		var b []byte
+//		err = tx.QueryRowContext(ctx, q).Scan(&b)
+//		return b, err
+//	}
+//
+// A panic inside query is recovered and reported as a "query" stage error.
+func CollectPostgresSchemaSnapshotWith(ctx context.Context, query SchemaQueryFunc, opts DbSchemaSnapshotOptions) (*DbSchemaSnapshotInput, error) {
+	if opts.Disabled || otelSDKDisabled() {
+		return nil, ErrDisabled
+	}
+	if query == nil {
+		return nil, schemaSnapshotError(SchemaSnapshotStageConfig, 0, errors.New("query function is required for schema snapshot collection"))
+	}
+	return collectPostgresSchemaSnapshot(ctx, opts, func(queryCtx context.Context) (any, error) {
+		raw, err := query(queryCtx, PostgresSchemaSnapshotSQL)
+		if raw == nil {
+			// Report a nil slice as NULL rather than an unsupported type.
+			return nil, err
+		}
+		return raw, err
+	})
+}
+
+func collectPostgresSchemaSnapshot(ctx context.Context, opts DbSchemaSnapshotOptions, run func(context.Context) (any, error)) (*DbSchemaSnapshotInput, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -362,13 +380,17 @@ func CollectPostgresSchemaSnapshot(ctx context.Context, db *sql.DB, opts DbSchem
 		raw any
 		err error
 	}
-	// database/sql drivers are expected to honor ctx, but not all do. Racing the
-	// scan keeps the hard fail-safe timeout even for a non-cancellable driver;
-	// the buffered channel prevents the late worker from leaking or panicking.
+	// Drivers are expected to honor ctx, but not all do. Racing the query keeps
+	// the hard fail-safe timeout even for a non-cancellable driver; the
+	// buffered channel prevents the late worker from leaking or blocking.
 	resultCh := make(chan queryResult, 1)
 	go func() {
-		var raw any
-		err := db.QueryRowContext(queryCtx, PostgresSchemaSnapshotSQL).Scan(&raw)
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				resultCh <- queryResult{err: fmt.Errorf("schema snapshot query panicked: %v", recovered)}
+			}
+		}()
+		raw, err := run(queryCtx)
 		resultCh <- queryResult{raw: raw, err: err}
 	}()
 
@@ -377,18 +399,50 @@ func CollectPostgresSchemaSnapshot(ctx context.Context, db *sql.DB, opts DbSchem
 	case result := <-resultCh:
 		if result.err != nil {
 			if queryCtx.Err() != nil {
-				return nil, fmt.Errorf("zenith: schema snapshot query canceled: %w", queryCtx.Err())
+				return nil, schemaSnapshotError(SchemaSnapshotStageTimeout, 0, fmt.Errorf("query did not finish within %s: %w", timeout, queryCtx.Err()))
 			}
-			return nil, fmt.Errorf("zenith: schema snapshot query failed: %w", result.err)
+			return nil, schemaSnapshotError(SchemaSnapshotStageQuery, 0, result.err)
 		}
 		raw = result.raw
 	case <-queryCtx.Done():
-		return nil, fmt.Errorf("zenith: schema snapshot query canceled: %w", queryCtx.Err())
+		return nil, schemaSnapshotError(SchemaSnapshotStageTimeout, 0, fmt.Errorf("query did not finish within %s: %w", timeout, queryCtx.Err()))
 	}
 
 	encoded, err := dbSchemaJSONBytes(raw)
 	if err != nil {
-		return nil, fmt.Errorf("zenith: schema snapshot result invalid: %w", err)
+		return nil, schemaSnapshotError(SchemaSnapshotStageDecode, 0, err)
+	}
+	return ParsePostgresSchemaSnapshot(encoded, opts)
+}
+
+// rawDbIndexMeta is the catalog-query shape of an index: the wire fields plus
+// the helper predicate (pg_get_expr(indpred)), which is never sent.
+type rawDbIndexMeta struct {
+	DbIndexMeta
+	Predicate *string `json:"predicate"`
+}
+
+type rawDbTableMeta struct {
+	DbTableMeta
+	Indexes []rawDbIndexMeta `json:"indexes"`
+}
+
+type rawDbSchemaSnapshot struct {
+	DbSchemaSnapshotInput
+	Tables []rawDbTableMeta `json:"tables"`
+}
+
+// ParsePostgresSchemaSnapshot parses the JSON produced by
+// PostgresSchemaSnapshotSQL (either the {"tables": [...]} document or a
+// {"snapshot": {...}} row wrapper), applies opts metadata overrides,
+// normalizes counters and arrays, and redacts partial-index predicates unless
+// opts.IncludeIndexPredicates is set. It lets callers that run the catalog
+// query themselves produce the exact payload PushDbSchemaSnapshot expects.
+// Errors are *SchemaSnapshotError values with the "decode" stage.
+func ParsePostgresSchemaSnapshot(raw []byte, opts DbSchemaSnapshotOptions) (*DbSchemaSnapshotInput, error) {
+	encoded := bytes.TrimSpace(raw)
+	if len(encoded) == 0 {
+		return nil, schemaSnapshotError(SchemaSnapshotStageDecode, 0, errors.New("schema snapshot JSON is empty"))
 	}
 
 	// Some drivers or test doubles return the row wrapper rather than the raw
@@ -402,12 +456,25 @@ func CollectPostgresSchemaSnapshot(ctx context.Context, db *sql.DB, opts DbSchem
 		}
 	}
 
-	var snapshot DbSchemaSnapshotInput
-	if err := json.Unmarshal(encoded, &snapshot); err != nil {
-		return nil, fmt.Errorf("zenith: decode schema snapshot: %w", err)
+	var parsed rawDbSchemaSnapshot
+	if err := json.Unmarshal(encoded, &parsed); err != nil {
+		return nil, schemaSnapshotError(SchemaSnapshotStageDecode, 0, err)
 	}
-	if snapshot.Tables == nil {
-		return nil, errors.New("zenith: schema snapshot payload is missing tables")
+	if parsed.Tables == nil {
+		return nil, schemaSnapshotError(SchemaSnapshotStageDecode, 0, errors.New("schema snapshot payload is missing tables"))
+	}
+
+	snapshot := parsed.DbSchemaSnapshotInput
+	snapshot.Tables = make([]DbTableMeta, len(parsed.Tables))
+	for tableIndex, rawTable := range parsed.Tables {
+		table := rawTable.DbTableMeta
+		table.Indexes = make([]DbIndexMeta, len(rawTable.Indexes))
+		for indexIndex, rawIndex := range rawTable.Indexes {
+			index := rawIndex.DbIndexMeta
+			index.Definition = redactIndexDefinition(index.Definition, rawIndex.Predicate, opts.IncludeIndexPredicates)
+			table.Indexes[indexIndex] = index
+		}
+		snapshot.Tables[tableIndex] = table
 	}
 
 	if value := strings.TrimSpace(opts.DBName); value != "" {
@@ -426,6 +493,31 @@ func CollectPostgresSchemaSnapshot(ctx context.Context, db *sql.DB, opts DbSchem
 		snapshot.DBSystem = "postgresql"
 	}
 	return normalizeDbSchemaSnapshot(&snapshot), nil
+}
+
+// redactIndexDefinition replaces a partial-index predicate with a placeholder
+// so literals (IDs, emails, tenant names) never leave the host. It fails
+// closed: when the predicate cannot be located at the end of the definition,
+// the definition is dropped entirely.
+func redactIndexDefinition(definition string, predicate *string, includePredicates bool) string {
+	if includePredicates || definition == "" {
+		return definition
+	}
+	if predicate == nil {
+		// Non-partial index. pg_get_indexdef only emits " WHERE " for partial
+		// indexes, so a WHERE without a reported predicate means the input did
+		// not come from the current catalog query; drop it rather than risk
+		// leaking literals.
+		if strings.Contains(definition, " WHERE ") {
+			return ""
+		}
+		return definition
+	}
+	suffix := " WHERE " + *predicate
+	if *predicate == "" || !strings.HasSuffix(definition, suffix) {
+		return ""
+	}
+	return strings.TrimSuffix(definition, suffix) + " WHERE " + redactedIndexPredicate
 }
 
 func clampNonNegative(value int64) int64 {
@@ -456,6 +548,7 @@ func normalizeDbSchemaSnapshot(input *DbSchemaSnapshotInput) *DbSchemaSnapshotIn
 		table.NTupIns = clampNonNegative(table.NTupIns)
 		table.NTupUpd = clampNonNegative(table.NTupUpd)
 		table.NTupDel = clampNonNegative(table.NTupDel)
+		table.PartitionCount = clampNonNegative(table.PartitionCount)
 		table.Columns = append([]DbColumnMeta{}, table.Columns...)
 		table.Constraints = append([]DbConstraintMeta{}, table.Constraints...)
 		table.Indexes = append([]DbIndexMeta{}, table.Indexes...)
@@ -476,41 +569,97 @@ func normalizeDbSchemaSnapshot(input *DbSchemaSnapshotInput) *DbSchemaSnapshotIn
 	return &out
 }
 
+// encodeDbSchemaSnapshotPayload marshals snapshot and gzip-compresses it when
+// the JSON exceeds MaxDbSchemaSnapshotPayloadBytes. It fails locally with the
+// "size" stage when the payload cannot fit, so no request is wasted on a 413.
+func encodeDbSchemaSnapshotPayload(snapshot *DbSchemaSnapshotInput) (body []byte, gzipped bool, err error) {
+	payload, err := json.Marshal(normalizeDbSchemaSnapshot(snapshot))
+	if err != nil {
+		return nil, false, schemaSnapshotError(SchemaSnapshotStageEncode, 0, err)
+	}
+	if len(payload) <= MaxDbSchemaSnapshotPayloadBytes {
+		return payload, false, nil
+	}
+	if len(payload) > MaxDbSchemaSnapshotDecompressedBytes {
+		return nil, false, schemaSnapshotError(SchemaSnapshotStageSize, 0, fmt.Errorf(
+			"encoded snapshot is %d bytes, exceeding the %d byte uncompressed limit; reduce the number of tables captured",
+			len(payload), MaxDbSchemaSnapshotDecompressedBytes))
+	}
+
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	if _, err := writer.Write(payload); err != nil {
+		return nil, false, schemaSnapshotError(SchemaSnapshotStageEncode, 0, fmt.Errorf("gzip snapshot: %w", err))
+	}
+	if err := writer.Close(); err != nil {
+		return nil, false, schemaSnapshotError(SchemaSnapshotStageEncode, 0, fmt.Errorf("gzip snapshot: %w", err))
+	}
+	if compressed.Len() > MaxDbSchemaSnapshotPayloadBytes {
+		return nil, false, schemaSnapshotError(SchemaSnapshotStageSize, 0, fmt.Errorf(
+			"gzip-compressed snapshot is %d bytes (%d uncompressed), exceeding the %d byte request limit; reduce the number of tables captured",
+			compressed.Len(), len(payload), MaxDbSchemaSnapshotPayloadBytes))
+	}
+	return compressed.Bytes(), true, nil
+}
+
 // PushDbSchemaSnapshot uploads snapshot using only the server-to-server OTLP
 // key. It deliberately never falls back to the browser ingest API key.
+//
+// JSON larger than MaxDbSchemaSnapshotPayloadBytes is sent with
+// Content-Encoding: gzip; payloads that still cannot fit fail locally with a
+// "size" stage error without making a request. Failures are
+// *SchemaSnapshotError values; ErrDisabled is returned when the client is
+// disabled or OTEL_SDK_DISABLED=true (checked on every call, like collection).
+//
+// An empty snapshot Environment or Release is filled from Config.Environment /
+// Config.Release so services sharing a database land on the same
+// (db_name, environment) key. The caller's snapshot is not modified.
 func (c *Client) PushDbSchemaSnapshot(ctx context.Context, snapshot *DbSchemaSnapshotInput) (*DbSchemaSnapshotAck, error) {
 	if c == nil {
-		return nil, errors.New("zenith: client is nil")
+		return nil, schemaSnapshotError(SchemaSnapshotStageConfig, 0, errors.New("client is nil"))
+	}
+	if c.disabled || c.otelDisabled || otelSDKDisabled() {
+		return nil, ErrDisabled
 	}
 	if snapshot == nil {
-		return nil, errors.New("zenith: schema snapshot is required")
+		return nil, schemaSnapshotError(SchemaSnapshotStageConfig, 0, errors.New("schema snapshot is required"))
 	}
 	otlpKey := strings.TrimSpace(c.otlpKey)
 	if otlpKey == "" {
-		return nil, errors.New("zenith: OTLPKey is required for schema snapshot upload")
+		return nil, schemaSnapshotError(SchemaSnapshotStageConfig, 0, errors.New("OTLPKey is required for schema snapshot upload"))
 	}
 	endpoint := strings.TrimSpace(c.dbSchemaSnapshotEndpoint)
 	if endpoint == "" {
-		return nil, errors.New("zenith: schema snapshot endpoint is not configured")
+		return nil, schemaSnapshotError(SchemaSnapshotStageConfig, 0, errors.New("schema snapshot endpoint is not configured"))
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
-	payload, err := json.Marshal(normalizeDbSchemaSnapshot(snapshot))
+	outgoing := *snapshot
+	if strings.TrimSpace(outgoing.Environment) == "" {
+		outgoing.Environment = c.environment
+	}
+	if strings.TrimSpace(outgoing.Release) == "" {
+		outgoing.Release = c.release
+	}
+	payload, gzipped, err := encodeDbSchemaSnapshotPayload(&outgoing)
 	if err != nil {
-		return nil, fmt.Errorf("zenith: encode schema snapshot: %w", err)
+		return nil, err
 	}
 
 	requestCtx, cancel := dbSchemaSnapshotContext(ctx, maxDbSchemaSnapshotTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return nil, fmt.Errorf("zenith: create schema snapshot request: %w", err)
+		return nil, schemaSnapshotError(SchemaSnapshotStageConfig, 0, fmt.Errorf("create request: %w", err))
 	}
 	req.Header.Set("Authorization", "Bearer "+otlpKey)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	if gzipped {
+		req.Header.Set("Content-Encoding", "gzip")
+	}
 
 	httpClient := c.httpClient
 	if httpClient == nil {
@@ -519,9 +668,9 @@ func (c *Client) PushDbSchemaSnapshot(ctx context.Context, snapshot *DbSchemaSna
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		if requestCtx.Err() != nil {
-			return nil, fmt.Errorf("zenith: schema snapshot upload canceled: %w", requestCtx.Err())
+			return nil, schemaSnapshotError(SchemaSnapshotStageTimeout, 0, fmt.Errorf("upload canceled: %w", requestCtx.Err()))
 		}
-		return nil, fmt.Errorf("zenith: schema snapshot upload network error: %w", err)
+		return nil, schemaSnapshotError(SchemaSnapshotStageNetwork, 0, err)
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
@@ -530,15 +679,26 @@ func (c *Client) PushDbSchemaSnapshot(ctx context.Context, snapshot *DbSchemaSna
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("zenith: schema snapshot upload returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		message := strings.TrimSpace(string(body))
+		if message == "" {
+			message = http.StatusText(resp.StatusCode)
+		}
+		stage := SchemaSnapshotStageHTTP
+		if resp.StatusCode == http.StatusRequestEntityTooLarge {
+			stage = SchemaSnapshotStageSize
+		}
+		return nil, schemaSnapshotError(stage, resp.StatusCode, fmt.Errorf("upload returned HTTP %d: %s", resp.StatusCode, message))
 	}
 
 	var ack DbSchemaSnapshotAck
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1024*1024)).Decode(&ack); err != nil {
-		return nil, fmt.Errorf("zenith: decode schema snapshot ack: %w", err)
+		if requestCtx.Err() != nil {
+			return nil, schemaSnapshotError(SchemaSnapshotStageTimeout, 0, fmt.Errorf("reading ack: %w", requestCtx.Err()))
+		}
+		return nil, schemaSnapshotError(SchemaSnapshotStageAck, 0, fmt.Errorf("decode ack: %w", err))
 	}
 	if ack.Status == "" || ack.SnapshotID == "" {
-		return nil, errors.New("zenith: schema snapshot ack is malformed")
+		return nil, schemaSnapshotError(SchemaSnapshotStageAck, 0, errors.New("ack is malformed: status and snapshot_id are required"))
 	}
 	return &ack, nil
 }

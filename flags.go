@@ -30,7 +30,13 @@ func featureFlagCacheKey(distinctID, orgID string) string {
 // POST /decide. Successful responses are cached per identity for FlagCacheTTL.
 // When a refresh fails and an expired cached response exists, the stale flags
 // are returned together with the refresh error.
+//
+// When the client is disabled or has no APIKey (server-only mode),
+// EvaluateFlags returns an empty map and a nil error without calling /decide.
 func (c *Client) EvaluateFlags(ctx context.Context, distinctID, orgID string) (map[string]any, error) {
+	if !c.analyticsEnabled() {
+		return map[string]any{}, nil
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -67,6 +73,9 @@ func (c *Client) EvaluateFlags(ctx context.Context, distinctID, orgID string) (m
 // refresh instead, respecting failure backoff). Only a completely cold cache
 // performs a bounded foreground fetch.
 func (c *Client) evaluateFlagsFailSafe(ctx context.Context, distinctID, orgID string) map[string]any {
+	if !c.analyticsEnabled() {
+		return nil
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -100,7 +109,8 @@ func (c *Client) evaluateFlagsFailSafe(ctx context.Context, distinctID, orgID st
 
 // IsFeatureEnabled is a fail-safe boolean feature flag helper. Refresh and
 // evaluation failures never propagate: a stale cached value is returned
-// immediately (with background refresh), then defaultValue.
+// immediately (with background refresh), then defaultValue. A disabled or
+// server-only (no APIKey) client always returns defaultValue.
 func (c *Client) IsFeatureEnabled(ctx context.Context, distinctID, orgID, flagKey string, defaultValue bool) (result bool) {
 	result = defaultValue
 	defer func() {
@@ -130,7 +140,8 @@ func (c *Client) IsFeatureEnabled(ctx context.Context, distinctID, orgID, flagKe
 // GetFeatureFlag is a fail-safe feature flag helper returning boolean flag
 // values or multivariate variant keys. Refresh and evaluation failures never
 // propagate: a stale cached value is returned immediately (with background
-// refresh), then defaultValue.
+// refresh), then defaultValue. A disabled or server-only (no APIKey) client
+// always returns defaultValue.
 func (c *Client) GetFeatureFlag(ctx context.Context, distinctID, orgID, flagKey string, defaultValue any) (result any) {
 	result = defaultValue
 	defer func() {

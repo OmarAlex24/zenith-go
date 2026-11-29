@@ -720,3 +720,42 @@ func TestRandReaderFailureFallsBackWithoutPanic(t *testing.T) {
 		Duration:  time.Millisecond,
 	})
 }
+
+func TestOTELSDKDisabledTurnsOffOTLPAndSchemaButNotAnalytics(t *testing.T) {
+	t.Setenv("OTEL_SDK_DISABLED", " True ")
+	server, count := pathRecorderServer(t)
+	client := newOTLPTestClient(t, server.URL, nil)
+	defer func() { _ = client.Close(context.Background()) }()
+	ctx := context.Background()
+
+	_, span := client.StartSpan(ctx, "work")
+	span.End()
+	if err := client.RecordDBQuery(ctx, DBQuery{System: "postgresql", Statement: "SELECT 1"}); err != nil {
+		t.Fatalf("RecordDBQuery: %v", err)
+	}
+	if err := client.Log(ctx, "info", "hello", nil); err != nil {
+		t.Fatalf("Log: %v", err)
+	}
+	if _, err := client.PushDbSchemaSnapshot(ctx, dbSchemaSnapshotFixture()); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("PushDbSchemaSnapshot error = %v, want ErrDisabled", err)
+	}
+
+	// Analytics and flags keep working.
+	if err := client.Capture(ctx, Event{Event: "signup", DistinctID: "u1"}); err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+	if !client.IsFeatureEnabled(ctx, "u1", "", "beta", false) {
+		t.Fatal("flags must still be evaluated under OTEL_SDK_DISABLED")
+	}
+	if err := client.Flush(ctx); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	if count("/otlp/v1/traces") != 0 || count("/otlp/v1/logs") != 0 || count("/api/db/schema-snapshot") != 0 {
+		t.Fatalf("OTEL_SDK_DISABLED must stop OTLP/schema requests: traces=%d logs=%d schema=%d",
+			count("/otlp/v1/traces"), count("/otlp/v1/logs"), count("/api/db/schema-snapshot"))
+	}
+	if count("/batch") != 1 || count("/decide") != 1 {
+		t.Fatalf("analytics/flags must be unaffected: batch=%d decide=%d", count("/batch"), count("/decide"))
+	}
+}

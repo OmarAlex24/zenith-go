@@ -37,12 +37,29 @@ var (
 type Config struct {
 	// Host is the base Zenith server URL, for example "https://zenith.example.com".
 	Host string
-	// APIKey is the project ingest key sent as Authorization: Bearer <key>.
+	// APIKey is the project ingest key sent as Authorization: Bearer <key> for
+	// product analytics (Capture, Identify, GroupIdentify) and feature flags.
+	// It is optional when OTLPKey is set ("server-only" mode): analytics calls
+	// then become clean no-ops returning nil, and flag helpers return their
+	// fallbacks without calling /decide.
 	APIKey string
-	// OTLPKey optionally authenticates server-to-server OTLP trace/log exports.
-	// It must be a project ai_key or mcp_key. Unlike APIKey, it is never used for
-	// browser ingestion and is never implicitly copied from APIKey.
+	// OTLPKey authenticates server-to-server OTLP trace/log exports and schema
+	// snapshot uploads. It must be a project ai_key or mcp_key. Unlike APIKey,
+	// it is never used for browser ingestion and is never implicitly copied
+	// from APIKey. At least one of APIKey or OTLPKey is required unless
+	// Disabled is set.
 	OTLPKey string
+	// Disabled turns the client into a no-op for local development, CI, or
+	// tests: no keys or Host are required, no goroutines are started, and no
+	// network requests are made. Capture-type and OTLP calls return nil, flag
+	// helpers return their fallbacks, EvaluateFlags returns an empty map, and
+	// PushDbSchemaSnapshot returns ErrDisabled.
+	//
+	// Independently, the standard OTEL_SDK_DISABLED=true environment variable
+	// (case-insensitive) disables OTLP trace/log export (read by NewClient) and
+	// schema snapshot collection/upload (checked on every call) while leaving
+	// analytics and flags on.
+	Disabled bool
 	// ServiceName is emitted as the OTLP resource service.name. Zero uses
 	// "unknown" when spans or logs are exported.
 	ServiceName string
@@ -116,6 +133,11 @@ type Client struct {
 	onError                  func(error)
 	flagCacheTTL             time.Duration
 	flagTimeout              time.Duration
+	// disabled makes every public method a no-op (Config.Disabled).
+	disabled bool
+	// otelDisabled reflects OTEL_SDK_DISABLED=true at construction: OTLP
+	// export and schema snapshots are off, analytics and flags are unaffected.
+	otelDisabled bool
 
 	flagCacheMu         sync.RWMutex
 	flagCache           map[string]featureFlagCacheEntry
@@ -127,6 +149,9 @@ type Client struct {
 	spanQueue []otelSpanExport
 	logQueue  []otelLogExport
 	closed    bool
+	// workerStarted is set (under mu) when the flush worker goroutine is
+	// started lazily by the first enqueued event, span, or log.
+	workerStarted bool
 
 	flushMu sync.Mutex
 	sendMu  sync.Mutex
@@ -138,8 +163,16 @@ type Client struct {
 	workerCancel context.CancelFunc
 }
 
-// NewClient validates cfg and starts the asynchronous flush worker.
+// NewClient validates cfg and returns a client. The asynchronous flush worker
+// is started lazily when the first event, span, or log is queued, so clients
+// used only for schema snapshots or flags never start a background goroutine.
+// With cfg.Disabled, NewClient performs no validation and returns a no-op
+// client.
 func NewClient(cfg Config) (*Client, error) {
+	if cfg.Disabled {
+		return newDisabledClient(), nil
+	}
+
 	host := strings.TrimSpace(cfg.Host)
 	if host == "" {
 		return nil, errors.New("zenith: Host is required")
@@ -150,8 +183,9 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 
 	apiKey := strings.TrimSpace(cfg.APIKey)
-	if apiKey == "" {
-		return nil, errors.New("zenith: APIKey is required")
+	otlpKey := strings.TrimSpace(cfg.OTLPKey)
+	if apiKey == "" && otlpKey == "" {
+		return nil, errors.New("zenith: APIKey (analytics/flags) or OTLPKey (server-only OTLP and schema snapshots) is required; set Disabled to turn the SDK off")
 	}
 
 	flushInterval := cfg.FlushInterval
@@ -226,13 +260,14 @@ func NewClient(cfg Config) (*Client, error) {
 		maxRetries:               maxRetries,
 		httpClient:               httpClient,
 		apiKey:                   apiKey,
-		otlpKey:                  strings.TrimSpace(cfg.OTLPKey),
+		otlpKey:                  otlpKey,
 		serviceName:              serviceName,
 		release:                  strings.TrimSpace(cfg.Release),
 		environment:              strings.TrimSpace(cfg.Environment),
 		onError:                  cfg.OnError,
 		flagCacheTTL:             flagCacheTTL,
 		flagTimeout:              flagTimeout,
+		otelDisabled:             otelSDKDisabled(),
 		flagCache:                make(map[string]featureFlagCacheEntry),
 		flagRefreshInFlight:      make(map[string]struct{}),
 		flagFailureUntil:         make(map[string]time.Time),
@@ -242,15 +277,64 @@ func NewClient(cfg Config) (*Client, error) {
 		workerCtx:                workerCtx,
 		workerCancel:             workerCancel,
 	}
-	go c.worker()
 	return c, nil
+}
+
+// newDisabledClient returns a fully inert client. Channels and maps are still
+// initialized so that no code path can panic on a nil map or channel.
+func newDisabledClient() *Client {
+	workerCtx, workerCancel := context.WithCancel(context.Background())
+	return &Client{
+		disabled:            true,
+		otelDisabled:        true,
+		flushInterval:       defaultFlushInterval,
+		maxBatchSize:        defaultMaxBatchSize,
+		maxQueueSize:        defaultMaxQueueSize,
+		flagCacheTTL:        defaultFlagCacheTTL,
+		flagTimeout:         defaultFlagTimeout,
+		flagCache:           make(map[string]featureFlagCacheEntry),
+		flagRefreshInFlight: make(map[string]struct{}),
+		flagFailureUntil:    make(map[string]time.Time),
+		wake:                make(chan struct{}, 1),
+		stopWorker:          make(chan struct{}),
+		workerDone:          make(chan struct{}),
+		workerCtx:           workerCtx,
+		workerCancel:        workerCancel,
+	}
+}
+
+// analyticsEnabled reports whether analytics and flag calls may use the
+// network: the client is not disabled and has an APIKey.
+func (c *Client) analyticsEnabled() bool {
+	return c != nil && !c.disabled && c.apiKey != ""
+}
+
+// otlpEnabled reports whether spans and logs are exported: the client is not
+// disabled, OTEL_SDK_DISABLED was not set, and an OTLPKey is configured.
+func (c *Client) otlpEnabled() bool {
+	return c != nil && !c.disabled && !c.otelDisabled && c.otlpKey != ""
+}
+
+// ensureWorkerLocked starts the flush worker on first use. c.mu must be held.
+func (c *Client) ensureWorkerLocked() {
+	if c.workerStarted || c.closed {
+		return
+	}
+	c.workerStarted = true
+	go c.worker()
 }
 
 // Capture buffers ev for asynchronous upload. It generates a UUIDv7 event_id
 // and client timestamp when omitted, normalizes identifiers the same way the
 // ingest API does, and attaches the W3C trace ID carried by ctx when ev does
 // not already specify one.
+//
+// Capture is a clean no-op returning nil when the client is disabled or has no
+// APIKey (server-only mode).
 func (c *Client) Capture(ctx context.Context, ev Event) error {
+	if !c.analyticsEnabled() {
+		return nil
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -326,6 +410,9 @@ func (c *Client) GroupIdentify(ctx context.Context, distinctID, orgID string, gr
 // preserves exact event IDs across retries so zenith-server can deduplicate
 // repeated delivery attempts server-side.
 func (c *Client) Flush(ctx context.Context) error {
+	if c == nil || c.disabled {
+		return nil
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -338,6 +425,9 @@ func (c *Client) Flush(ctx context.Context) error {
 // after Close begins return ErrClientClosed. Close is safe to call more than
 // once; after the queue has been drained, subsequent calls are no-ops.
 func (c *Client) Close(ctx context.Context) error {
+	if c == nil || c.disabled {
+		return nil
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -347,21 +437,26 @@ func (c *Client) Close(ctx context.Context) error {
 		c.closed = true
 		close(c.stopWorker)
 	}
+	workerStarted := c.workerStarted
 	c.mu.Unlock()
 
-	select {
-	case <-c.workerDone:
-		// Release the worker context once it is no longer needed. In-flight worker
-		// uploads are normally allowed to finish so a clean shutdown does not create
-		// avoidable duplicate delivery attempts.
+	if workerStarted {
+		select {
+		case <-c.workerDone:
+			// Release the worker context once it is no longer needed. In-flight worker
+			// uploads are normally allowed to finish so a clean shutdown does not create
+			// avoidable duplicate delivery attempts.
+			c.workerCancel()
+		case <-ctx.Done():
+			// A caller-provided deadline is the escape hatch for a hung custom
+			// transport. Cancelling the worker may make its current upload fail after
+			// the server accepted it; retained event IDs make the later retry safe and
+			// idempotent on zenith-server.
+			c.workerCancel()
+			return ctx.Err()
+		}
+	} else {
 		c.workerCancel()
-	case <-ctx.Done():
-		// A caller-provided deadline is the escape hatch for a hung custom
-		// transport. Cancelling the worker may make its current upload fail after
-		// the server accepted it; retained event IDs make the later retry safe and
-		// idempotent on zenith-server.
-		c.workerCancel()
-		return ctx.Err()
 	}
 
 	c.flushMu.Lock()
@@ -394,6 +489,7 @@ func (c *Client) enqueue(ev Event) error {
 		return ErrQueueFull
 	}
 	c.queue = append(c.queue, ev)
+	c.ensureWorkerLocked()
 	shouldWake := len(c.queue) >= c.maxBatchSize
 	c.mu.Unlock()
 
