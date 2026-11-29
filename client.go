@@ -56,7 +56,7 @@ type Config struct {
 	// PushDbSchemaSnapshot returns ErrDisabled.
 	//
 	// Independently, the standard OTEL_SDK_DISABLED=true environment variable
-	// (case-insensitive) disables OTLP trace/log export (read by NewClient) and
+	// (case-insensitive) disables OTLP trace/log/metric export (read by NewClient) and
 	// schema snapshot collection/upload (checked on every call) while leaving
 	// analytics and flags on.
 	Disabled bool
@@ -73,6 +73,17 @@ type Config struct {
 	Release string
 	// Environment is emitted as the OTLP resource deployment.environment.
 	Environment string
+	// ServiceInstanceID is emitted as the OTLP resource service.instance.id on metric
+	// exports so replicas never merge into one series. Zero uses service.instance.id from
+	// OTEL_RESOURCE_ATTRIBUTES, else a random UUIDv7 per Client.
+	ServiceInstanceID string
+	// RuntimeMetrics opts in to periodic Go runtime metrics (goroutines, heap alloc/inuse,
+	// memory used, GC goal, allocations, GC count and total pause time). Requires OTLPKey.
+	RuntimeMetrics bool
+	// MetricsInterval controls how often runtime metrics and registered metrics callbacks
+	// (RegisterMetricsCallback, RegisterDBStats) are collected and exported to
+	// POST /otlp/v1/metrics. Zero uses 30 seconds; values below 1 second are raised to 1s.
+	MetricsInterval time.Duration
 	// FlushInterval controls how often the background worker uploads events.
 	// Zero uses the default of 5 seconds.
 	FlushInterval time.Duration
@@ -125,6 +136,7 @@ type Client struct {
 	decideEndpoint           string
 	otlpTracesEndpoint       string
 	otlpLogsEndpoint         string
+	otlpMetricsEndpoint      string
 	dbSchemaSnapshotEndpoint string
 	flushInterval            time.Duration
 	maxBatchSize             int
@@ -140,6 +152,12 @@ type Client struct {
 	onError                  func(error)
 	flagCacheTTL             time.Duration
 	flagTimeout              time.Duration
+	metricsInterval          time.Duration
+	metricsCallbackTimeout   time.Duration
+	runtimeMetrics           bool
+	instanceID               string
+	// startTime is the start_time_unix_nano of cumulative metric points.
+	startTime time.Time
 	// disabled makes every public method a no-op (Config.Disabled).
 	disabled bool
 	// otelDisabled reflects OTEL_SDK_DISABLED=true at construction: OTLP
@@ -155,13 +173,21 @@ type Client struct {
 	queue     []Event
 	spanQueue []otelSpanExport
 	logQueue  []otelLogExport
-	closed    bool
+	// metricQueue holds collected metric points awaiting export (bounded by MaxQueueSize).
+	metricQueue []otelMetricPoint
+	// finalMetricsCollected records that Close already ran its final metrics collection.
+	finalMetricsCollected bool
+	closed                bool
 	// workerStarted is set (under mu) when the flush worker goroutine is
 	// started lazily by the first enqueued event, span, or log.
 	workerStarted bool
 
 	flushMu sync.Mutex
 	sendMu  sync.Mutex
+
+	metricsMu        sync.Mutex
+	metricsCallbacks []metricsCallbackEntry
+	metricsNextID    uint64
 
 	wake         chan struct{}
 	stopWorker   chan struct{}
@@ -243,6 +269,18 @@ func NewClient(cfg Config) (*Client, error) {
 		return nil, fmt.Errorf("zenith: FlagTimeout cannot be negative: %s", cfg.FlagTimeout)
 	}
 
+	metricsInterval := cfg.MetricsInterval
+	if metricsInterval == 0 {
+		metricsInterval = defaultMetricsInterval
+	}
+	if metricsInterval < 0 {
+		return nil, fmt.Errorf("zenith: MetricsInterval cannot be negative: %s", cfg.MetricsInterval)
+	}
+	if metricsInterval < minMetricsInterval {
+		metricsInterval = minMetricsInterval
+	}
+	instanceID := resolveServiceInstanceID(cfg.ServiceInstanceID)
+
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 10 * time.Second}
@@ -260,6 +298,7 @@ func NewClient(cfg Config) (*Client, error) {
 		decideEndpoint:           baseEndpoint + "/decide",
 		otlpTracesEndpoint:       baseEndpoint + "/otlp/v1/traces",
 		otlpLogsEndpoint:         baseEndpoint + "/otlp/v1/logs",
+		otlpMetricsEndpoint:      baseEndpoint + "/otlp/v1/metrics",
 		dbSchemaSnapshotEndpoint: baseEndpoint + "/api/db/schema-snapshot",
 		flushInterval:            flushInterval,
 		maxBatchSize:             maxBatchSize,
@@ -275,6 +314,11 @@ func NewClient(cfg Config) (*Client, error) {
 		onError:                  cfg.OnError,
 		flagCacheTTL:             flagCacheTTL,
 		flagTimeout:              flagTimeout,
+		metricsInterval:          metricsInterval,
+		metricsCallbackTimeout:   defaultMetricsCallbackTimeout,
+		runtimeMetrics:           cfg.RuntimeMetrics,
+		instanceID:               instanceID,
+		startTime:                time.Now(),
 		otelDisabled:             otelSDKDisabled(),
 		flagCache:                make(map[string]featureFlagCacheEntry),
 		flagRefreshInFlight:      make(map[string]struct{}),
@@ -284,6 +328,12 @@ func NewClient(cfg Config) (*Client, error) {
 		workerDone:               make(chan struct{}),
 		workerCtx:                workerCtx,
 		workerCancel:             workerCancel,
+	}
+	if c.runtimeMetrics && c.otlpEnabled() {
+		// Opt-in runtime metrics export periodically even when nothing else is queued.
+		c.mu.Lock()
+		c.ensureWorkerLocked()
+		c.mu.Unlock()
 	}
 	return c, nil
 }
@@ -296,6 +346,7 @@ func newDisabledClient() *Client {
 		disabled:            true,
 		otelDisabled:        true,
 		flushInterval:       defaultFlushInterval,
+		metricsInterval:     defaultMetricsInterval,
 		maxBatchSize:        defaultMaxBatchSize,
 		maxQueueSize:        defaultMaxQueueSize,
 		flagCacheTTL:        defaultFlagCacheTTL,
@@ -467,6 +518,17 @@ func (c *Client) Close(ctx context.Context) error {
 		c.workerCancel()
 	}
 
+	// One final metrics collection so short-lived jobs still report their last values. It is
+	// skipped when ctx is already done and on later Close calls, and is bounded by the
+	// callback timeout, so Close never hangs on a blocking callback.
+	c.mu.Lock()
+	finalCollection := !c.finalMetricsCollected
+	c.finalMetricsCollected = true
+	c.mu.Unlock()
+	if finalCollection {
+		c.collectMetrics(ctx)
+	}
+
 	c.flushMu.Lock()
 	defer c.flushMu.Unlock()
 	return c.flushAll(ctx)
@@ -519,6 +581,8 @@ func (c *Client) worker() {
 
 	ticker := time.NewTicker(c.flushInterval)
 	defer ticker.Stop()
+	metricsTicker := time.NewTicker(c.metricsInterval)
+	defer metricsTicker.Stop()
 
 	for {
 		select {
@@ -528,6 +592,11 @@ func (c *Client) worker() {
 			c.flushPending(c.workerCtx)
 		case <-ticker.C:
 			c.flushPending(c.workerCtx)
+		case <-metricsTicker.C:
+			if c.metricsActive() {
+				c.collectMetrics(c.workerCtx)
+				c.flushPending(c.workerCtx)
+			}
 		}
 	}
 }
@@ -558,6 +627,7 @@ func (c *Client) flushAll(ctx context.Context) error {
 		c.flushBatchesLocked(ctx, c.queueLength()),
 		c.flushSpanBatchesLocked(ctx, c.spanQueueLength()),
 		c.flushLogBatchesLocked(ctx, c.logQueueLength()),
+		c.flushMetricBatchesLocked(ctx, c.metricQueueLength()),
 	)
 }
 
