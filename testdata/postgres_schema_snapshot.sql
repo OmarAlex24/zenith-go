@@ -3,7 +3,10 @@ WITH RECURSIVE root_tables AS MATERIALIZED (
     SELECT
         cls.oid AS table_oid,
         n.nspname::text AS schema_name,
-        cls.relname::text AS table_name
+        cls.relname::text AS table_name,
+        cls.relkind = 'p' AS is_partitioned,
+        cls.relrowsecurity AS rls_enabled,
+        cls.relforcerowsecurity AS rls_forced
     FROM pg_catalog.pg_class cls
     JOIN pg_catalog.pg_namespace n ON n.oid = cls.relnamespace
     WHERE cls.relkind IN ('r', 'p')
@@ -42,6 +45,21 @@ descendant_relations AS MATERIALIZED (
 tree_relations AS MATERIALIZED (
     SELECT DISTINCT rel_oid
     FROM table_tree
+),
+hypertable_roots AS MATERIALIZED (
+    SELECT dr.root_oid AS table_oid
+    FROM descendant_relations dr
+    JOIN pg_catalog.pg_class child ON child.oid = dr.rel_oid
+    JOIN pg_catalog.pg_namespace child_ns ON child_ns.oid = child.relnamespace
+    WHERE left(child_ns.nspname, 12) = '_timescaledb'
+       OR (left(child.relname::text, 7) = '_hyper_' AND right(child.relname::text, 6) = '_chunk')
+    UNION
+    SELECT rt.table_oid
+    FROM root_tables rt
+    JOIN pg_catalog.pg_trigger trg ON trg.tgrelid = rt.table_oid
+    JOIN pg_catalog.pg_proc trg_fn ON trg_fn.oid = trg.tgfoid
+    WHERE trg.tgname = 'ts_insert_blocker'
+       OR trg_fn.proname = 'insert_blocker'
 ),
 relation_indexes AS MATERIALIZED (
     SELECT
@@ -173,6 +191,39 @@ index_matches AS MATERIALIZED (
      AND fc.predicate_sig = fp.predicate_sig
      AND fc.expressions_sig = fp.expressions_sig
 ),
+index_expression_calls AS MATERIALIZED (
+    SELECT ri.index_oid, call.ids[1]::oid AS func_oid, NULL::oid AS op_oid
+    FROM root_tables rt
+    JOIN relation_indexes ri ON ri.rel_oid = rt.table_oid
+    JOIN pg_catalog.pg_index idx ON idx.indexrelid = ri.index_oid
+    CROSS JOIN LATERAL regexp_matches(idx.indexprs::text, ':funcid ([0-9]+)', 'g') AS call(ids)
+    WHERE idx.indexprs IS NOT NULL
+    UNION ALL
+    SELECT ri.index_oid, call.ids[2]::oid, call.ids[1]::oid
+    FROM root_tables rt
+    JOIN relation_indexes ri ON ri.rel_oid = rt.table_oid
+    JOIN pg_catalog.pg_index idx ON idx.indexrelid = ri.index_oid
+    CROSS JOIN LATERAL regexp_matches(idx.indexprs::text, ':opno ([0-9]+) :opfuncid ([0-9]+)', 'g') AS call(ids)
+    WHERE idx.indexprs IS NOT NULL
+),
+index_leaky_functions AS MATERIALIZED (
+    SELECT
+        labels.index_oid,
+        to_jsonb((array_agg(labels.label ORDER BY labels.label))[1:16]) AS functions
+    FROM (
+        SELECT DISTINCT
+            iec.index_oid,
+            CASE
+                WHEN op.oid IS NULL THEN fn.proname::text
+                ELSE op.oprname::text || ' (' || fn.proname::text || ')'
+            END AS label
+        FROM index_expression_calls iec
+        JOIN pg_catalog.pg_proc fn ON fn.oid = iec.func_oid
+        LEFT JOIN pg_catalog.pg_operator op ON op.oid = iec.op_oid
+        WHERE NOT fn.proleakproof
+    ) labels
+    GROUP BY labels.index_oid
+),
 index_rollup AS MATERIALIZED (
     SELECT
         im.parent_index_oid,
@@ -214,7 +265,7 @@ columns_meta AS MATERIALIZED (
     SELECT
         att.attrelid AS table_oid,
         jsonb_agg(
-            jsonb_build_object(
+            jsonb_strip_nulls(jsonb_build_object(
                 'name', att.attname,
                 'data_type', CASE
                     WHEN typ.typtype = 'd' THEN
@@ -232,8 +283,9 @@ columns_meta AS MATERIALIZED (
                 END,
                 'nullable', NOT (att.attnotnull OR (typ.typtype = 'd' AND typ.typnotnull)),
                 'has_default', att.attgenerated = '' AND def.adrelid IS NOT NULL,
-                'is_primary_key', pk.attnum IS NOT NULL
-            )
+                'is_primary_key', pk.attnum IS NOT NULL,
+                'comment', left(col_comment.description, 512)
+            ))
             ORDER BY att.attnum
         ) AS columns_json
     FROM root_tables rt
@@ -253,6 +305,10 @@ columns_meta AS MATERIALIZED (
     LEFT JOIN primary_key_columns pk
       ON pk.table_oid = att.attrelid
      AND pk.attnum = att.attnum
+    LEFT JOIN pg_catalog.pg_description col_comment
+      ON col_comment.objoid = att.attrelid
+     AND col_comment.classoid = 'pg_catalog.pg_class'::pg_catalog.regclass
+     AND col_comment.objsubid = att.attnum
     GROUP BY att.attrelid
 ),
 table_constraints AS MATERIALIZED (
@@ -330,7 +386,9 @@ indexes_meta AS MATERIALIZED (
                 'idx_scan', (ri.idx_scan + COALESCE(ir.idx_scan, 0))::bigint,
                 'index_bytes', (ri.index_bytes + COALESCE(ir.index_bytes, 0))::bigint,
                 'definition', pg_catalog.pg_get_indexdef(ri.index_oid),
-                'predicate', ri.predicate
+                'predicate', ri.predicate,
+                'has_expressions', ri.expressions IS NOT NULL,
+                'non_leakproof_functions', COALESCE(ilf.functions, '[]'::jsonb)
             )
             ORDER BY ri.index_name
         ) AS indexes_json
@@ -338,9 +396,25 @@ indexes_meta AS MATERIALIZED (
     JOIN relation_indexes ri ON ri.rel_oid = rt.table_oid
     JOIN relation_index_columns ric ON ric.index_oid = ri.index_oid
     LEFT JOIN index_rollup ir ON ir.parent_index_oid = ri.index_oid
+    LEFT JOIN index_leaky_functions ilf ON ilf.index_oid = ri.index_oid
     GROUP BY ri.rel_oid
 )
 SELECT jsonb_build_object(
+    'stats_reset_ms', (
+        SELECT floor(EXTRACT(EPOCH FROM pg_catalog.pg_stat_get_db_stat_reset_time(db.oid)) * 1000)::bigint
+        FROM pg_catalog.pg_database db
+        WHERE db.datname = pg_catalog.current_database()
+    ),
+    'in_recovery', pg_catalog.pg_is_in_recovery(),
+    'timescaledb_hypertables_readable', EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_class ts_view
+        JOIN pg_catalog.pg_namespace ts_ns ON ts_ns.oid = ts_view.relnamespace
+        WHERE ts_ns.nspname = 'timescaledb_information'
+          AND ts_view.relname = 'hypertables'
+          AND pg_catalog.has_schema_privilege(ts_ns.oid, 'USAGE')
+          AND pg_catalog.has_table_privilege(ts_view.oid, 'SELECT')
+    ),
     'tables', COALESCE(
         jsonb_agg(
             jsonb_build_object(
@@ -360,6 +434,10 @@ SELECT jsonb_build_object(
                     ELSE floor(EXTRACT(EPOCH FROM tr.last_autovacuum) * 1000)::bigint
                 END,
                 'partition_count', tr.partition_count,
+                'is_hypertable', ht.table_oid IS NOT NULL,
+                'is_partitioned', rt.is_partitioned,
+                'rls_enabled', rt.rls_enabled,
+                'rls_forced', rt.rls_forced,
                 'columns', COALESCE(cm.columns_json, '[]'::jsonb),
                 'constraints', COALESCE(ctm.constraints_json, '[]'::jsonb),
                 'indexes', COALESCE(im.indexes_json, '[]'::jsonb)
@@ -374,3 +452,4 @@ JOIN table_rollup tr ON tr.table_oid = rt.table_oid
 LEFT JOIN columns_meta cm ON cm.table_oid = rt.table_oid
 LEFT JOIN constraints_meta ctm ON ctm.table_oid = rt.table_oid
 LEFT JOIN indexes_meta im ON im.table_oid = rt.table_oid
+LEFT JOIN hypertable_roots ht ON ht.table_oid = rt.table_oid

@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 type dbSchemaTestDriver struct{}
@@ -914,5 +915,258 @@ func TestPushDbSchemaSnapshotHonorsOTELSDKDisabledSetAfterNewClient(t *testing.T
 	}
 	if got := calls.Load(); got != 0 {
 		t.Fatalf("disabled push made %d requests", got)
+	}
+}
+
+// rawCatalogSignalsSnapshot mirrors the catalog query output with the
+// instance, RLS, TimescaleDB, comment and LEAKPROOF fields.
+const rawCatalogSignalsSnapshot = `{"stats_reset_ms":1764000000000,"in_recovery":true,"tables":[{
+	"schema":"app","name":"device_command","row_estimate":10,"dead_tuples":0,"table_bytes":1,"index_bytes":1,
+	"seq_scan":19457,"idx_scan":0,"n_tup_ins":0,"n_tup_upd":0,"n_tup_del":0,"partition_count":0,
+	"is_hypertable":false,"is_partitioned":false,"rls_enabled":false,"rls_forced":true,
+	"columns":[
+		{"name":"id","data_type":"bigint","nullable":false,"has_default":true,"is_primary_key":true},
+		{"name":"unit_label","data_type":"text","nullable":true,"has_default":false,"is_primary_key":false,"comment":"  Snapshot histórico: etiqueta  "}
+	],
+	"constraints":[],
+	"indexes":[
+		{"name":"device_command_key_part_idx","columns":[],"is_unique":false,"is_primary":false,"is_valid":true,"idx_scan":0,"index_bytes":8192,
+		 "definition":"CREATE INDEX device_command_key_part_idx ON app.device_command USING btree (split_part(device_key, '-'::text, 1))",
+		 "predicate":null,"has_expressions":true,"non_leakproof_functions":["split_part","->> (jsonb_object_field_text)","split_part"," "]},
+		{"name":"device_command_pkey","columns":["id"],"is_unique":true,"is_primary":true,"is_valid":true,"idx_scan":5,"index_bytes":8192,
+		 "definition":"CREATE UNIQUE INDEX device_command_pkey ON app.device_command USING btree (id)","predicate":null,
+		 "has_expressions":false,"non_leakproof_functions":[]}
+	]
+},{
+	"schema":"metrics","name":"readings","row_estimate":0,"dead_tuples":0,"table_bytes":0,"index_bytes":0,
+	"seq_scan":0,"idx_scan":0,"n_tup_ins":0,"n_tup_upd":0,"n_tup_del":0,"partition_count":800,
+	"is_hypertable":true,"is_partitioned":false,"rls_enabled":false,"rls_forced":false,
+	"columns":[],"constraints":[],"indexes":[]
+}]}`
+
+func TestParsePostgresSchemaSnapshotCarriesCatalogSignals(t *testing.T) {
+	snapshot, err := ParsePostgresSchemaSnapshot([]byte(rawCatalogSignalsSnapshot), DbSchemaSnapshotOptions{InstanceID: "  replica-1 "})
+	if err != nil {
+		t.Fatalf("ParsePostgresSchemaSnapshot: %v", err)
+	}
+	if snapshot.StatsResetMS != 1764000000000 || snapshot.InRecovery == nil || !*snapshot.InRecovery {
+		t.Fatalf("stats_reset_ms / in_recovery not parsed: %+v", snapshot)
+	}
+	if snapshot.InstanceID != "replica-1" {
+		t.Fatalf("InstanceID option not applied: %q", snapshot.InstanceID)
+	}
+	commands := snapshot.Tables[0]
+	if !commands.RLSForced || !commands.RLSEnabled {
+		t.Fatalf("FORCE RLS implies RLS enabled: %+v", commands)
+	}
+	if got := commands.Columns[1].Comment; got != "Snapshot histórico: etiqueta" {
+		t.Fatalf("comment not trimmed: %q", got)
+	}
+	leaky := commands.Indexes[0]
+	if !leaky.HasExpressions || strings.Join(leaky.NonLeakproofFunctions, "|") != "->> (jsonb_object_field_text)|split_part" {
+		t.Fatalf("non-LEAKPROOF functions not normalized: %+v", leaky)
+	}
+	if !snapshot.Tables[1].IsHypertable || snapshot.Tables[1].PartitionCount != 800 {
+		t.Fatalf("hypertable flags not parsed: %+v", snapshot.Tables[1])
+	}
+
+	wire, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	text := string(wire)
+	for _, want := range []string{`"instance_id":"replica-1"`, `"in_recovery":true`, `"stats_reset_ms":1764000000000`, `"rls_forced":true`, `"is_hypertable":true`, `"has_expressions":true`} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("wire payload is missing %s: %s", want, text)
+		}
+	}
+	// Defaults stay off the wire so plain schemas are accepted by older servers.
+	var decoded struct {
+		Tables []map[string]json.RawMessage `json:"tables"`
+	}
+	if err := json.Unmarshal(wire, &decoded); err != nil {
+		t.Fatalf("decode wire: %v", err)
+	}
+	for _, key := range []string{"is_partitioned", "is_hypertable"} {
+		if _, ok := decoded.Tables[0][key]; ok {
+			t.Fatalf("false %s must be omitted: %s", key, text)
+		}
+	}
+	if strings.Count(text, `"non_leakproof_functions"`) != 1 || strings.Count(text, `"comment"`) != 1 {
+		t.Fatalf("empty function lists and comments must be omitted: %s", text)
+	}
+}
+
+func TestNormalizeDbSchemaSnapshotCapsCommentsAndFunctionLabels(t *testing.T) {
+	snapshot := dbSchemaSnapshotFixture()
+	snapshot.Tables[0].Columns[0].Comment = strings.Repeat("é", 400)
+	labels := make([]string, 0, 20)
+	for i := 19; i >= 0; i-- {
+		labels = append(labels, fmt.Sprintf("fn_%02d", i))
+	}
+	snapshot.Tables[0].Indexes[0].NonLeakproofFunctions = labels
+	snapshot.StatsResetMS = -5
+	out := normalizeDbSchemaSnapshot(snapshot)
+	comment := out.Tables[0].Columns[0].Comment
+	if len(comment) > maxDbColumnCommentBytes || !utf8.ValidString(comment) {
+		t.Fatalf("comment must be capped on a rune boundary: %d bytes, valid=%v", len(comment), utf8.ValidString(comment))
+	}
+	functions := out.Tables[0].Indexes[0].NonLeakproofFunctions
+	if len(functions) != maxDbNonLeakproofFunctions || functions[0] != "fn_00" {
+		t.Fatalf("function labels must be sorted and capped: %v", functions)
+	}
+	if out.StatsResetMS != 0 {
+		t.Fatalf("negative stats_reset_ms must clamp to 0: %d", out.StatsResetMS)
+	}
+}
+
+func TestPushDbSchemaSnapshotSendsInstanceIDAndDecodesAck(t *testing.T) {
+	ack := strings.TrimSuffix(dbSchemaPushAck(), "}") + `,"instance_id":"replica-1"}`
+	server, requests, _ := dbSchemaPushRecorder(t, http.StatusOK, ack)
+	client := newTestClient(t, server.URL, func(cfg *Config) { cfg.OTLPKey = "zn_ai_server" })
+	defer func() { _ = client.Close(context.Background()) }()
+	snapshot := dbSchemaSnapshotFixture()
+	snapshot.InstanceID = "replica-1"
+	got, err := client.PushDbSchemaSnapshot(context.Background(), snapshot)
+	if err != nil {
+		t.Fatalf("PushDbSchemaSnapshot: %v", err)
+	}
+	if got.InstanceID != "replica-1" {
+		t.Fatalf("ack instance_id not decoded: %+v", got)
+	}
+	if req := receiveDbSchemaPushRequest(t, requests); !bytes.Contains(req.body, []byte(`"instance_id":"replica-1"`)) {
+		t.Fatalf("instance_id must be sent: %s", req.body)
+	}
+	plain := dbSchemaSnapshotFixture()
+	if _, err := client.PushDbSchemaSnapshot(context.Background(), plain); err != nil {
+		t.Fatalf("PushDbSchemaSnapshot: %v", err)
+	}
+	if req := receiveDbSchemaPushRequest(t, requests); bytes.Contains(req.body, []byte("instance_id")) || bytes.Contains(req.body, []byte("in_recovery")) {
+		t.Fatalf("unset instance fields must be omitted: %s", req.body)
+	}
+}
+
+// timescaleSnapshot is a catalog query result with the probe gate set to
+// readable: "conditions" has chunks (already a hypertable), "metrics" is an
+// empty hypertable pg_catalog cannot recognize, "users" is a plain table.
+func timescaleSnapshot(readable bool) []byte {
+	return []byte(fmt.Sprintf(`{"timescaledb_hypertables_readable": %t, "tables": [
+		{"schema": "public", "name": "conditions", "is_hypertable": true, "partition_count": 3, "columns": [{"name": "time", "data_type": "timestamptz"}]},
+		{"schema": "telemetry", "name": "metrics", "columns": [{"name": "time", "data_type": "timestamptz"}]},
+		{"schema": "public", "name": "users", "columns": [{"name": "id", "data_type": "bigint", "is_primary_key": true}]}
+	]}`, readable))
+}
+
+func hypertableFlags(snapshot *DbSchemaSnapshotInput) map[string]bool {
+	flags := map[string]bool{}
+	for _, table := range snapshot.Tables {
+		flags[table.Schema+"."+table.Name] = table.IsHypertable
+	}
+	return flags
+}
+
+func TestCollectPostgresSchemaSnapshotFlagsEmptyHypertablesFromTimescaleDB(t *testing.T) {
+	var queries []string
+	query := func(ctx context.Context, q string) ([]byte, error) {
+		queries = append(queries, q)
+		if q == timescaleDBHypertablesSQL {
+			return []byte(`[{"schema": "public", "name": "conditions"}, {"schema": "telemetry", "name": "metrics"}, {"schema": "other", "name": "users"}]`), nil
+		}
+		return timescaleSnapshot(true), nil
+	}
+	snapshot, err := CollectPostgresSchemaSnapshotWith(context.Background(), query, DbSchemaSnapshotOptions{})
+	if err != nil {
+		t.Fatalf("CollectPostgresSchemaSnapshotWith: %v", err)
+	}
+	if len(queries) != 2 || queries[0] != PostgresSchemaSnapshotSQL || queries[1] != timescaleDBHypertablesSQL {
+		t.Fatalf("unexpected queries: %d", len(queries))
+	}
+	want := map[string]bool{"public.conditions": true, "telemetry.metrics": true, "public.users": false}
+	if got := hypertableFlags(snapshot); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("hypertable flags = %v, want %v", got, want)
+	}
+	body, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(body, []byte("timescaledb_hypertables_readable")) {
+		t.Fatalf("the helper flag must never reach the wire: %s", body)
+	}
+}
+
+func TestCollectPostgresSchemaSnapshotSkipsTheHypertableProbeUnlessNeeded(t *testing.T) {
+	for name, raw := range map[string][]byte{
+		// Plain PostgreSQL (or an older catalog query): no extra query at all.
+		"not readable": timescaleSnapshot(false),
+		"no flag":      []byte(rawPartialIndexSnapshot),
+		"no tables":    []byte(`{"timescaledb_hypertables_readable": true, "tables": []}`),
+		"all flagged":  []byte(`{"timescaledb_hypertables_readable": true, "tables": [{"schema": "public", "name": "conditions", "is_hypertable": true}]}`),
+	} {
+		calls := 0
+		_, err := CollectPostgresSchemaSnapshotWith(context.Background(), func(context.Context, string) ([]byte, error) {
+			calls++
+			return raw, nil
+		}, DbSchemaSnapshotOptions{})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if calls != 1 {
+			t.Fatalf("%s: %d queries, want only the catalog query", name, calls)
+		}
+	}
+}
+
+func TestCollectPostgresSchemaSnapshotIgnoresEveryHypertableProbeFailure(t *testing.T) {
+	probes := map[string]func(ctx context.Context) ([]byte, error){
+		"relation error": func(context.Context) ([]byte, error) {
+			return nil, errors.New(`ERROR: permission denied for view hypertables (SQLSTATE 42501)`)
+		},
+		"panic":        func(context.Context) ([]byte, error) { panic("driver bug") },
+		"nil":          func(context.Context) ([]byte, error) { return nil, nil },
+		"not a list":   func(context.Context) ([]byte, error) { return timescaleSnapshot(true), nil },
+		"malformed":    func(context.Context) ([]byte, error) { return []byte(`[{"schema": 1}`), nil },
+		"ignores ctx":  func(context.Context) ([]byte, error) { time.Sleep(400 * time.Millisecond); return []byte(`[]`), nil },
+		"honours ctx":  func(ctx context.Context) ([]byte, error) { <-ctx.Done(); return nil, ctx.Err() },
+		"empty result": func(context.Context) ([]byte, error) { return []byte(`[]`), nil },
+	}
+	for name, probe := range probes {
+		start := time.Now()
+		snapshot, err := CollectPostgresSchemaSnapshotWith(context.Background(), func(ctx context.Context, q string) ([]byte, error) {
+			if q == timescaleDBHypertablesSQL {
+				return probe(ctx)
+			}
+			return timescaleSnapshot(true), nil
+		}, DbSchemaSnapshotOptions{Timeout: 150 * time.Millisecond})
+		if err != nil {
+			t.Fatalf("%s: a failing probe must never fail the snapshot: %v", name, err)
+		}
+		want := map[string]bool{"public.conditions": true, "telemetry.metrics": false, "public.users": false}
+		if got := hypertableFlags(snapshot); fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("%s: hypertable flags = %v, want %v", name, got, want)
+		}
+		if elapsed := time.Since(start); elapsed > 350*time.Millisecond {
+			t.Fatalf("%s: the probe must share the collection timeout; elapsed=%s", name, elapsed)
+		}
+	}
+
+	// database/sql test driver: it answers every query with the catalog JSON.
+	db := openDbSchemaTestDB(&dbSchemaTestConnector{value: string(timescaleSnapshot(true))})
+	defer db.Close()
+	snapshot, err := CollectPostgresSchemaSnapshot(context.Background(), db, DbSchemaSnapshotOptions{})
+	if err != nil {
+		t.Fatalf("CollectPostgresSchemaSnapshot: %v", err)
+	}
+	if hypertableFlags(snapshot)["telemetry.metrics"] {
+		t.Fatal("an unrecognized probe answer must leave the snapshot unchanged")
+	}
+}
+
+func TestParsePostgresSchemaSnapshotNeverProbesOrSendsTheHelperFlag(t *testing.T) {
+	snapshot, err := ParsePostgresSchemaSnapshot(timescaleSnapshot(true), DbSchemaSnapshotOptions{})
+	if err != nil {
+		t.Fatalf("ParsePostgresSchemaSnapshot: %v", err)
+	}
+	if hypertableFlags(snapshot)["telemetry.metrics"] {
+		t.Fatal("ParsePostgresSchemaSnapshot runs no query, so empty hypertables stay unflagged")
 	}
 }

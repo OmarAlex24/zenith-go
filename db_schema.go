@@ -11,8 +11,10 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -30,6 +32,12 @@ const (
 	MaxDbSchemaSnapshotDecompressedBytes = 16_777_216
 
 	redactedIndexPredicate = "[predicate redacted]"
+
+	// maxDbColumnCommentBytes caps a column comment (COMMENT ON COLUMN) on the
+	// wire; the server truncates to the same size.
+	maxDbColumnCommentBytes = 512
+	// maxDbNonLeakproofFunctions caps DbIndexMeta.NonLeakproofFunctions.
+	maxDbNonLeakproofFunctions = 16
 )
 
 // ErrDisabled is returned when schema snapshot work is switched off:
@@ -116,6 +124,11 @@ type DbColumnMeta struct {
 	Nullable     bool   `json:"nullable"`
 	HasDefault   bool   `json:"has_default"`
 	IsPrimaryKey bool   `json:"is_primary_key"`
+	// Comment is the COMMENT ON COLUMN text (trimmed, at most 512 bytes). A
+	// comment starting with "Snapshot histórico:" / "Historical snapshot:"
+	// marks an intentional copy, which the Database Map never reports as
+	// suspected column duplication. Sent only when non-empty.
+	Comment string `json:"comment,omitempty"`
 }
 
 // DbConstraintMeta matches the Phase 8 database schema wire contract.
@@ -142,6 +155,13 @@ type DbIndexMeta struct {
 	IdxScan    int64    `json:"idx_scan"`
 	IndexBytes int64    `json:"index_bytes"`
 	Definition string   `json:"definition,omitempty"`
+	// HasExpressions is true for expression indexes (pg_index.indexprs).
+	HasExpressions bool `json:"has_expressions,omitempty"`
+	// NonLeakproofFunctions lists the functions and operators of the index
+	// expressions that are not LEAKPROOF (e.g. "split_part",
+	// "->> (jsonb_object_field_text)"), sorted, at most 16. Under row-level
+	// security PostgreSQL cannot use such an index for application roles.
+	NonLeakproofFunctions []string `json:"non_leakproof_functions,omitempty"`
 }
 
 // DbTableMeta matches the Phase 8 database schema wire contract.
@@ -162,20 +182,43 @@ type DbTableMeta struct {
 	// at any depth, inheritance children, TimescaleDB chunks) whose statistics
 	// were rolled into this table. It is only sent when greater than zero so
 	// plain schemas stay compatible with servers that predate the field.
-	PartitionCount int64              `json:"partition_count,omitempty"`
-	Columns        []DbColumnMeta     `json:"columns"`
-	Constraints    []DbConstraintMeta `json:"constraints"`
-	Indexes        []DbIndexMeta      `json:"indexes"`
+	PartitionCount int64 `json:"partition_count,omitempty"`
+	// IsHypertable marks a TimescaleDB hypertable (detected from pg_catalog:
+	// chunks in a _timescaledb* schema, or the legacy ts_insert_blocker
+	// trigger; the Collect helpers also read timescaledb_information.hypertables
+	// so empty hypertables of TimescaleDB 2.32+ are flagged too). Hypertables
+	// never get missing_primary_key, and their zero-scan indexes stay
+	// advisory. The flags below are only sent when true.
+	IsHypertable bool `json:"is_hypertable,omitempty"`
+	// IsPartitioned marks a declaratively partitioned table (relkind 'p').
+	IsPartitioned bool `json:"is_partitioned,omitempty"`
+	// RLSEnabled / RLSForced mirror relrowsecurity / relforcerowsecurity.
+	RLSEnabled  bool               `json:"rls_enabled,omitempty"`
+	RLSForced   bool               `json:"rls_forced,omitempty"`
+	Columns     []DbColumnMeta     `json:"columns"`
+	Constraints []DbConstraintMeta `json:"constraints"`
+	Indexes     []DbIndexMeta      `json:"indexes"`
 }
 
 // DbSchemaSnapshotInput is the payload accepted by POST /api/db/schema-snapshot.
 type DbSchemaSnapshotInput struct {
-	DBName       string        `json:"db_name,omitempty"`
-	DBSystem     string        `json:"db_system,omitempty"`
-	Environment  string        `json:"environment,omitempty"`
-	Release      string        `json:"release,omitempty"`
-	CapturedAtMS int64         `json:"captured_at_ms,omitempty"`
-	Tables       []DbTableMeta `json:"tables"`
+	DBName       string `json:"db_name,omitempty"`
+	DBSystem     string `json:"db_system,omitempty"`
+	Environment  string `json:"environment,omitempty"`
+	Release      string `json:"release,omitempty"`
+	CapturedAtMS int64  `json:"captured_at_ms,omitempty"`
+	// StatsResetMS is pg_stat_database.stats_reset of the instance the
+	// statistics were read from (Unix ms; 0 = never reset / unknown). The
+	// Database Map keeps unused_index advisory while it is unknown or recent.
+	StatsResetMS int64 `json:"stats_reset_ms,omitempty"`
+	// InRecovery is pg_is_in_recovery() of that instance (true = replica).
+	InRecovery *bool `json:"in_recovery,omitempty"`
+	// InstanceID names the database instance (e.g. "primary", "replica-1").
+	// Each instance is stored separately and the map sums their scans, so an
+	// index used only on a replica is never reported unused. Empty: the
+	// server uses "replica" when InRecovery is true, else "primary".
+	InstanceID string        `json:"instance_id,omitempty"`
+	Tables     []DbTableMeta `json:"tables"`
 }
 
 // DbSchemaSnapshotOptions configures CollectPostgresSchemaSnapshot,
@@ -185,6 +228,9 @@ type DbSchemaSnapshotOptions struct {
 	Environment  string
 	Release      string
 	CapturedAtMS int64
+	// InstanceID overrides the snapshot's database instance (see
+	// DbSchemaSnapshotInput.InstanceID). Set it when several replicas push.
+	InstanceID string
 	// Timeout bounds the catalog query. Zero uses 8 seconds; values are
 	// clamped to [100ms, 10s].
 	Timeout time.Duration
@@ -222,6 +268,8 @@ type DbSchemaSnapshotAck struct {
 	MaxDecompressedBytes int64  `json:"max_decompressed_bytes,omitempty"`
 	DashboardPath        string `json:"dashboard_path,omitempty"`
 	DashboardURL         string `json:"dashboard_url,omitempty"`
+	// InstanceID is the database instance the snapshot was stored under.
+	InstanceID string `json:"instance_id,omitempty"`
 }
 
 // SchemaQueryFunc runs query (PostgresSchemaSnapshotSQL) and returns the
@@ -303,9 +351,9 @@ func CollectPostgresSchemaSnapshot(ctx context.Context, db *sql.DB, opts DbSchem
 	if db == nil {
 		return nil, schemaSnapshotError(SchemaSnapshotStageConfig, 0, errors.New("db is required for schema snapshot collection"))
 	}
-	return collectPostgresSchemaSnapshot(ctx, opts, func(queryCtx context.Context) (any, error) {
+	return collectPostgresSchemaSnapshot(ctx, opts, func(queryCtx context.Context, query string) (any, error) {
 		var raw any
-		err := db.QueryRowContext(queryCtx, PostgresSchemaSnapshotSQL).Scan(&raw)
+		err := db.QueryRowContext(queryCtx, query).Scan(&raw)
 		return raw, err
 	})
 }
@@ -350,6 +398,15 @@ func CollectPostgresSchemaSnapshot(ctx context.Context, db *sql.DB, opts DbSchem
 //	}
 //
 // A panic inside query is recovered and reported as a "query" stage error.
+//
+// TimescaleDB: when the catalog query reports a readable
+// timescaledb_information.hypertables view and some table is not flagged as a
+// hypertable yet, query is called a second time, with a single-row,
+// single-JSON-column probe of that view (also marked
+// /* zenith:schema-snapshot */), within the same timeout. It flags hypertables
+// that have no chunk yet, which pg_catalog alone cannot tell apart from plain
+// tables on TimescaleDB 2.32+. Any failure of the probe is ignored and never
+// reported. Plain PostgreSQL never runs it.
 func CollectPostgresSchemaSnapshotWith(ctx context.Context, query SchemaQueryFunc, opts DbSchemaSnapshotOptions) (*DbSchemaSnapshotInput, error) {
 	if opts.Disabled || otelSDKDisabled() {
 		return nil, ErrDisabled
@@ -357,8 +414,8 @@ func CollectPostgresSchemaSnapshotWith(ctx context.Context, query SchemaQueryFun
 	if query == nil {
 		return nil, schemaSnapshotError(SchemaSnapshotStageConfig, 0, errors.New("query function is required for schema snapshot collection"))
 	}
-	return collectPostgresSchemaSnapshot(ctx, opts, func(queryCtx context.Context) (any, error) {
-		raw, err := query(queryCtx, PostgresSchemaSnapshotSQL)
+	return collectPostgresSchemaSnapshot(ctx, opts, func(queryCtx context.Context, q string) (any, error) {
+		raw, err := query(queryCtx, q)
 		if raw == nil {
 			// Report a nil slice as NULL rather than an unsupported type.
 			return nil, err
@@ -367,7 +424,7 @@ func CollectPostgresSchemaSnapshotWith(ctx context.Context, query SchemaQueryFun
 	})
 }
 
-func collectPostgresSchemaSnapshot(ctx context.Context, opts DbSchemaSnapshotOptions, run func(context.Context) (any, error)) (*DbSchemaSnapshotInput, error) {
+func collectPostgresSchemaSnapshot(ctx context.Context, opts DbSchemaSnapshotOptions, run schemaQueryRunner) (*DbSchemaSnapshotInput, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -376,13 +433,41 @@ func collectPostgresSchemaSnapshot(ctx context.Context, opts DbSchemaSnapshotOpt
 	queryCtx, cancel := dbSchemaSnapshotContext(ctx, timeout)
 	defer cancel()
 
+	raw, err := raceSchemaQuery(queryCtx, run, PostgresSchemaSnapshotSQL)
+	if err != nil {
+		if queryCtx.Err() != nil {
+			return nil, schemaSnapshotError(SchemaSnapshotStageTimeout, 0, fmt.Errorf("query did not finish within %s: %w", timeout, queryCtx.Err()))
+		}
+		return nil, schemaSnapshotError(SchemaSnapshotStageQuery, 0, err)
+	}
+
+	encoded, err := dbSchemaJSONBytes(raw)
+	if err != nil {
+		return nil, schemaSnapshotError(SchemaSnapshotStageDecode, 0, err)
+	}
+	snapshot, hypertablesReadable, err := parsePostgresSchemaSnapshot(encoded, opts)
+	if err != nil {
+		return nil, err
+	}
+	if hypertablesReadable {
+		markEmptyHypertables(queryCtx, run, snapshot)
+	}
+	return snapshot, nil
+}
+
+// schemaQueryRunner runs one catalog query and returns its single JSON column.
+type schemaQueryRunner func(ctx context.Context, query string) (any, error)
+
+// raceSchemaQuery returns when run finishes or ctx is done, whichever comes
+// first. Drivers are expected to honor ctx, but not all do. Racing the query
+// keeps the hard fail-safe timeout even for a non-cancellable driver; the
+// buffered channel prevents the late worker from leaking or blocking. A panic
+// inside run is returned as an error.
+func raceSchemaQuery(ctx context.Context, run schemaQueryRunner, query string) (any, error) {
 	type queryResult struct {
 		raw any
 		err error
 	}
-	// Drivers are expected to honor ctx, but not all do. Racing the query keeps
-	// the hard fail-safe timeout even for a non-cancellable driver; the
-	// buffered channel prevents the late worker from leaking or blocking.
 	resultCh := make(chan queryResult, 1)
 	go func() {
 		defer func() {
@@ -390,29 +475,60 @@ func collectPostgresSchemaSnapshot(ctx context.Context, opts DbSchemaSnapshotOpt
 				resultCh <- queryResult{err: fmt.Errorf("schema snapshot query panicked: %v", recovered)}
 			}
 		}()
-		raw, err := run(queryCtx)
+		raw, err := run(ctx, query)
 		resultCh <- queryResult{raw: raw, err: err}
 	}()
-
-	var raw any
 	select {
 	case result := <-resultCh:
-		if result.err != nil {
-			if queryCtx.Err() != nil {
-				return nil, schemaSnapshotError(SchemaSnapshotStageTimeout, 0, fmt.Errorf("query did not finish within %s: %w", timeout, queryCtx.Err()))
-			}
-			return nil, schemaSnapshotError(SchemaSnapshotStageQuery, 0, result.err)
-		}
-		raw = result.raw
-	case <-queryCtx.Done():
-		return nil, schemaSnapshotError(SchemaSnapshotStageTimeout, 0, fmt.Errorf("query did not finish within %s: %w", timeout, queryCtx.Err()))
+		return result.raw, result.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
+}
 
+// markEmptyHypertables flags the tables listed by
+// timescaledb_information.hypertables as hypertables. TimescaleDB 2.32+
+// creates no insert-blocker trigger, so a hypertable without chunks looks like
+// a plain table in pg_catalog. It only probes when some table is not flagged
+// yet, shares the collection deadline, and leaves the snapshot unchanged on any
+// failure (permissions, cancellation, a driver or test double that does not
+// know the query, malformed output).
+func markEmptyHypertables(ctx context.Context, run schemaQueryRunner, snapshot *DbSchemaSnapshotInput) {
+	pending := false
+	for _, table := range snapshot.Tables {
+		if !table.IsHypertable {
+			pending = true
+			break
+		}
+	}
+	if !pending || ctx.Err() != nil {
+		return
+	}
+	raw, err := raceSchemaQuery(ctx, run, timescaleDBHypertablesSQL)
+	if err != nil {
+		return
+	}
 	encoded, err := dbSchemaJSONBytes(raw)
 	if err != nil {
-		return nil, schemaSnapshotError(SchemaSnapshotStageDecode, 0, err)
+		return
 	}
-	return ParsePostgresSchemaSnapshot(encoded, opts)
+	var hypertables []struct {
+		Schema string `json:"schema"`
+		Name   string `json:"name"`
+	}
+	if json.Unmarshal(encoded, &hypertables) != nil {
+		return
+	}
+	names := make(map[[2]string]struct{}, len(hypertables))
+	for _, hypertable := range hypertables {
+		names[[2]string{hypertable.Schema, hypertable.Name}] = struct{}{}
+	}
+	for i := range snapshot.Tables {
+		table := &snapshot.Tables[i]
+		if _, ok := names[[2]string{table.Schema, table.Name}]; ok {
+			table.IsHypertable = true
+		}
+	}
 }
 
 // rawDbIndexMeta is the catalog-query shape of an index: the wire fields plus
@@ -430,6 +546,9 @@ type rawDbTableMeta struct {
 type rawDbSchemaSnapshot struct {
 	DbSchemaSnapshotInput
 	Tables []rawDbTableMeta `json:"tables"`
+	// TimescaleDBHypertablesReadable is the catalog query's helper flag (never
+	// sent): timescaledb_information.hypertables exists and is readable.
+	TimescaleDBHypertablesReadable bool `json:"timescaledb_hypertables_readable"`
 }
 
 // ParsePostgresSchemaSnapshot parses the JSON produced by
@@ -440,9 +559,16 @@ type rawDbSchemaSnapshot struct {
 // query themselves produce the exact payload PushDbSchemaSnapshot expects.
 // Errors are *SchemaSnapshotError values with the "decode" stage.
 func ParsePostgresSchemaSnapshot(raw []byte, opts DbSchemaSnapshotOptions) (*DbSchemaSnapshotInput, error) {
+	snapshot, _, err := parsePostgresSchemaSnapshot(raw, opts)
+	return snapshot, err
+}
+
+// parsePostgresSchemaSnapshot is ParsePostgresSchemaSnapshot plus the catalog
+// query's timescaledb_hypertables_readable helper flag.
+func parsePostgresSchemaSnapshot(raw []byte, opts DbSchemaSnapshotOptions) (*DbSchemaSnapshotInput, bool, error) {
 	encoded := bytes.TrimSpace(raw)
 	if len(encoded) == 0 {
-		return nil, schemaSnapshotError(SchemaSnapshotStageDecode, 0, errors.New("schema snapshot JSON is empty"))
+		return nil, false, schemaSnapshotError(SchemaSnapshotStageDecode, 0, errors.New("schema snapshot JSON is empty"))
 	}
 
 	// Some drivers or test doubles return the row wrapper rather than the raw
@@ -458,10 +584,10 @@ func ParsePostgresSchemaSnapshot(raw []byte, opts DbSchemaSnapshotOptions) (*DbS
 
 	var parsed rawDbSchemaSnapshot
 	if err := json.Unmarshal(encoded, &parsed); err != nil {
-		return nil, schemaSnapshotError(SchemaSnapshotStageDecode, 0, err)
+		return nil, false, schemaSnapshotError(SchemaSnapshotStageDecode, 0, err)
 	}
 	if parsed.Tables == nil {
-		return nil, schemaSnapshotError(SchemaSnapshotStageDecode, 0, errors.New("schema snapshot payload is missing tables"))
+		return nil, false, schemaSnapshotError(SchemaSnapshotStageDecode, 0, errors.New("schema snapshot payload is missing tables"))
 	}
 
 	snapshot := parsed.DbSchemaSnapshotInput
@@ -489,10 +615,13 @@ func ParsePostgresSchemaSnapshot(raw []byte, opts DbSchemaSnapshotOptions) (*DbS
 	if opts.CapturedAtMS > 0 {
 		snapshot.CapturedAtMS = opts.CapturedAtMS
 	}
+	if value := strings.TrimSpace(opts.InstanceID); value != "" {
+		snapshot.InstanceID = value
+	}
 	if strings.TrimSpace(snapshot.DBSystem) == "" {
 		snapshot.DBSystem = "postgresql"
 	}
-	return normalizeDbSchemaSnapshot(&snapshot), nil
+	return normalizeDbSchemaSnapshot(&snapshot), parsed.TimescaleDBHypertablesReadable, nil
 }
 
 // redactIndexDefinition replaces a partial-index predicate with a placeholder
@@ -531,11 +660,51 @@ func cloneStrings(values []string) []string {
 	return append([]string{}, values...)
 }
 
+// truncateUTF8 cuts value to at most maxBytes without splitting a rune.
+func truncateUTF8(value string, maxBytes int) string {
+	if len(value) <= maxBytes {
+		return value
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(value[cut]) {
+		cut--
+	}
+	return value[:cut]
+}
+
+// normalizeFunctionLabels trims, deduplicates, sorts and caps the
+// non-LEAKPROOF function labels; nil when empty so the field is omitted.
+func normalizeFunctionLabels(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		if _, dup := seen[value]; dup {
+			continue
+		}
+		seen[value] = struct{}{}
+		out = append(out, value)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	if len(out) > maxDbNonLeakproofFunctions {
+		out = out[:maxDbNonLeakproofFunctions]
+	}
+	return out
+}
+
 func normalizeDbSchemaSnapshot(input *DbSchemaSnapshotInput) *DbSchemaSnapshotInput {
 	if input == nil {
 		return nil
 	}
 	out := *input
+	out.StatsResetMS = clampNonNegative(out.StatsResetMS)
+	out.InstanceID = strings.TrimSpace(out.InstanceID)
 	out.Tables = append([]DbTableMeta{}, input.Tables...)
 	for tableIndex := range out.Tables {
 		table := &out.Tables[tableIndex]
@@ -552,6 +721,11 @@ func normalizeDbSchemaSnapshot(input *DbSchemaSnapshotInput) *DbSchemaSnapshotIn
 		table.Columns = append([]DbColumnMeta{}, table.Columns...)
 		table.Constraints = append([]DbConstraintMeta{}, table.Constraints...)
 		table.Indexes = append([]DbIndexMeta{}, table.Indexes...)
+		table.RLSEnabled = table.RLSEnabled || table.RLSForced
+		for columnIndex := range table.Columns {
+			column := &table.Columns[columnIndex]
+			column.Comment = truncateUTF8(strings.TrimSpace(column.Comment), maxDbColumnCommentBytes)
+		}
 
 		for constraintIndex := range table.Constraints {
 			constraint := &table.Constraints[constraintIndex]
@@ -564,6 +738,7 @@ func normalizeDbSchemaSnapshot(input *DbSchemaSnapshotInput) *DbSchemaSnapshotIn
 			index.Columns = cloneStrings(index.Columns)
 			index.IdxScan = clampNonNegative(index.IdxScan)
 			index.IndexBytes = clampNonNegative(index.IndexBytes)
+			index.NonLeakproofFunctions = normalizeFunctionLabels(index.NonLeakproofFunctions)
 		}
 	}
 	return &out
