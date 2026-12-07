@@ -1,6 +1,8 @@
 package zenith
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,10 +18,12 @@ import (
 )
 
 type otlpRecordedRequest struct {
-	path          string
-	authorization string
-	contentType   string
-	body          []byte
+	path            string
+	authorization   string
+	contentType     string
+	contentEncoding string
+	body            []byte
+	rawBody         []byte
 }
 
 func otlpRecorderServer(t *testing.T) (*httptest.Server, <-chan otlpRecordedRequest) {
@@ -30,16 +34,24 @@ func otlpRecorderServer(t *testing.T) (*httptest.Server, <-chan otlpRecordedRequ
 			http.NotFound(w, r)
 			return
 		}
-		body, err := io.ReadAll(r.Body)
+		rawBody, err := io.ReadAll(r.Body)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		encoding := r.Header.Get("Content-Encoding")
+		body, err := decodeMaybeGzipBody(encoding, rawBody)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		requests <- otlpRecordedRequest{
-			path:          r.URL.Path,
-			authorization: r.Header.Get("Authorization"),
-			contentType:   r.Header.Get("Content-Type"),
-			body:          body,
+			path:            r.URL.Path,
+			authorization:   r.Header.Get("Authorization"),
+			contentType:     r.Header.Get("Content-Type"),
+			contentEncoding: encoding,
+			body:            body,
+			rawBody:         rawBody,
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -47,6 +59,21 @@ func otlpRecorderServer(t *testing.T) (*httptest.Server, <-chan otlpRecordedRequ
 	}))
 	t.Cleanup(server.Close)
 	return server, requests
+}
+
+func decodeMaybeGzipBody(encoding string, rawBody []byte) ([]byte, error) {
+	if encoding == "" {
+		return rawBody, nil
+	}
+	if encoding != "gzip" {
+		return nil, fmt.Errorf("unsupported content encoding %q", encoding)
+	}
+	reader, err := gzip.NewReader(bytes.NewReader(rawBody))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = reader.Close() }()
+	return io.ReadAll(reader)
 }
 
 func newOTLPTestClient(t *testing.T, host string, mutate func(*Config)) *Client {
@@ -231,6 +258,83 @@ func TestStartSpanWithoutTraceGeneratesValidTraceAndNoopsWithoutClient(t *testin
 	span.SetAttribute("key", "value")
 	span.RecordError(errors.New("boom"))
 	span.End()
+}
+
+func TestOTLPLargeTraceAndLogPayloadsUseGzip(t *testing.T) {
+	server, requests := otlpRecorderServer(t)
+	client := newOTLPTestClient(t, server.URL, nil)
+	defer func() { _ = client.Close(context.Background()) }()
+
+	large := strings.Repeat("x", 1500)
+	spanCtx, span := client.StartSpan(context.Background(), "large trace", WithAttributes(map[string]any{
+		"large_attribute": large,
+	}))
+	span.End()
+	if err := client.Log(spanCtx, "INFO", large, nil); err != nil {
+		t.Fatalf("Log: %v", err)
+	}
+	if err := client.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	traceReq := receiveOTLPRequest(t, requests)
+	if traceReq.contentEncoding != "gzip" {
+		t.Fatalf("trace Content-Encoding = %q, want gzip", traceReq.contentEncoding)
+	}
+	if len(traceReq.rawBody) >= len(traceReq.body) {
+		t.Fatalf("repetitive compressed trace body should be smaller: raw=%d plain=%d", len(traceReq.rawBody), len(traceReq.body))
+	}
+	tracePayload := decodeJSONMap(t, traceReq.body)
+	_, exportedSpan := firstOfKind(t, tracePayload, "resourceSpans", "scopeSpans", "spans")
+	if got := otlpAttrsToMap(t, exportedSpan)["large_attribute"]; got != large {
+		t.Fatalf("round-tripped trace attribute length/value mismatch: %#v", got)
+	}
+
+	logReq := receiveOTLPRequest(t, requests)
+	if logReq.contentEncoding != "gzip" {
+		t.Fatalf("log Content-Encoding = %q, want gzip", logReq.contentEncoding)
+	}
+	logPayload := decodeJSONMap(t, logReq.body)
+	_, exportedLog := firstOfKind(t, logPayload, "resourceLogs", "scopeLogs", "logRecords")
+	if got := exportedLog["body"].(map[string]any)["stringValue"]; got != large {
+		t.Fatalf("round-tripped log body length/value mismatch: %#v", got)
+	}
+}
+
+func TestOTLPSmallPayloadsRemainUncompressed(t *testing.T) {
+	type recorded struct {
+		path     string
+		encoding string
+		body     []byte
+	}
+	requests := make(chan recorded, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		requests <- recorded{path: r.URL.Path, encoding: r.Header.Get("Content-Encoding"), body: body}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"partialSuccess":{},"status":"ok"}`))
+	}))
+	defer server.Close()
+	client := newOTLPTestClient(t, server.URL, nil)
+
+	for _, tc := range []struct {
+		signal string
+		path   string
+	}{
+		{signal: "trace", path: "/otlp/v1/traces"},
+		{signal: "log", path: "/otlp/v1/logs"},
+		{signal: "metric", path: "/otlp/v1/metrics"},
+	} {
+		payload := []byte(`{"small":true}`)
+		retryable, retryAfter, err := client.postOTLPOnce(context.Background(), server.URL+tc.path, payload, tc.signal)
+		if err != nil || retryable || retryAfter != nil {
+			t.Fatalf("%s postOTLPOnce = retryable %v retryAfter %v err %v", tc.signal, retryable, retryAfter, err)
+		}
+		got := <-requests
+		if got.path != tc.path || got.encoding != "" || !bytes.Equal(got.body, payload) {
+			t.Fatalf("%s small request = path %q encoding %q body %q", tc.signal, got.path, got.encoding, got.body)
+		}
+	}
 }
 
 func TestSpanAndLogExportUseOTLPJSONContractAndServerKey(t *testing.T) {
@@ -668,7 +772,13 @@ func TestSpanAndOTLPHandleCyclicAndDeepAttributes(t *testing.T) {
 	// Verify end-to-end span attribute setting and export never stack-overflows.
 	var received []byte
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		received, _ = io.ReadAll(r.Body)
+		rawBody, _ := io.ReadAll(r.Body)
+		decoded, err := decodeMaybeGzipBody(r.Header.Get("Content-Encoding"), rawBody)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		received = decoded
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"partialSuccess":{}}`))
 	}))

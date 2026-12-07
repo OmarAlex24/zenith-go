@@ -802,13 +802,24 @@ func (c *Client) postOTLPWithRetries(ctx context.Context, endpoint string, paylo
 }
 
 func (c *Client) postOTLPOnce(ctx context.Context, endpoint string, payload []byte, signal string) (retryable bool, retryAfter *time.Duration, err error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	wireBody := payload
+	gzipped := false
+	if len(payload) > 1024 {
+		if compressed, compressErr := gzipBytes(payload); compressErr == nil {
+			wireBody = compressed
+			gzipped = true
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(wireBody))
 	if err != nil {
 		return false, nil, fmt.Errorf("zenith: create OTLP %s request: %w", signal, err)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.otlpKey)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	if gzipped {
+		req.Header.Set("Content-Encoding", "gzip")
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {

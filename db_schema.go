@@ -2,7 +2,6 @@ package zenith
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -761,20 +760,17 @@ func encodeDbSchemaSnapshotPayload(snapshot *DbSchemaSnapshotInput) (body []byte
 			len(payload), MaxDbSchemaSnapshotDecompressedBytes))
 	}
 
-	var compressed bytes.Buffer
-	writer := gzip.NewWriter(&compressed)
-	if _, err := writer.Write(payload); err != nil {
+	compressedBytes, err := gzipBytes(payload)
+	if err != nil {
 		return nil, false, schemaSnapshotError(SchemaSnapshotStageEncode, 0, fmt.Errorf("gzip snapshot: %w", err))
 	}
-	if err := writer.Close(); err != nil {
-		return nil, false, schemaSnapshotError(SchemaSnapshotStageEncode, 0, fmt.Errorf("gzip snapshot: %w", err))
-	}
-	if compressed.Len() > MaxDbSchemaSnapshotPayloadBytes {
+	compressedLen := len(compressedBytes)
+	if compressedLen > MaxDbSchemaSnapshotPayloadBytes {
 		return nil, false, schemaSnapshotError(SchemaSnapshotStageSize, 0, fmt.Errorf(
 			"gzip-compressed snapshot is %d bytes (%d uncompressed), exceeding the %d byte request limit; reduce the number of tables captured",
-			compressed.Len(), len(payload), MaxDbSchemaSnapshotPayloadBytes))
+			compressedLen, len(payload), MaxDbSchemaSnapshotPayloadBytes))
 	}
-	return compressed.Bytes(), true, nil
+	return compressedBytes, true, nil
 }
 
 // PushDbSchemaSnapshot uploads snapshot using only the server-to-server OTLP

@@ -36,10 +36,12 @@ func fakeDB(t *testing.T) *sql.DB {
 }
 
 type metricsRecorder struct {
-	mu       sync.Mutex
-	bodies   [][]byte
-	auth     []string
-	requests atomic.Int64
+	mu               sync.Mutex
+	bodies           [][]byte
+	rawBodies        [][]byte
+	auth             []string
+	contentEncodings []string
+	requests         atomic.Int64
 }
 
 func metricsServer(t *testing.T, status int) (*httptest.Server, *metricsRecorder) {
@@ -55,10 +57,18 @@ func metricsServer(t *testing.T, status int) (*httptest.Server, *metricsRecorder
 			http.NotFound(w, r)
 			return
 		}
-		body, _ := io.ReadAll(r.Body)
+		rawBody, _ := io.ReadAll(r.Body)
+		encoding := r.Header.Get("Content-Encoding")
+		body, err := decodeMaybeGzipBody(encoding, rawBody)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		rec.mu.Lock()
 		rec.bodies = append(rec.bodies, body)
+		rec.rawBodies = append(rec.rawBodies, rawBody)
 		rec.auth = append(rec.auth, r.Header.Get("Authorization"))
+		rec.contentEncodings = append(rec.contentEncodings, encoding)
 		rec.mu.Unlock()
 		rec.requests.Add(1)
 		w.WriteHeader(status)
@@ -126,6 +136,42 @@ func exportedMetrics(t *testing.T, payload map[string]any) (map[string]any, map[
 		}
 	}
 	return resourceAttrs, out
+}
+
+func TestLargeMetricsPayloadUsesGzip(t *testing.T) {
+	server, rec := metricsServer(t, http.StatusOK)
+	client := newOTLPTestClient(t, server.URL, nil)
+	defer func() { _ = client.Close(context.Background()) }()
+
+	large := strings.Repeat("m", 1500)
+	client.RegisterMetricsCallback("large", func(_ context.Context, m MetricRecorder) {
+		m.Gauge("large.metric", "{test}", 1, map[string]any{"large_attribute": large})
+	})
+	client.collectMetrics(context.Background())
+	if err := client.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	rec.mu.Lock()
+	if len(rec.bodies) == 0 {
+		rec.mu.Unlock()
+		t.Fatal("no metrics request received")
+	}
+	encoding := rec.contentEncodings[0]
+	rawLen := len(rec.rawBodies[0])
+	plainLen := len(rec.bodies[0])
+	rec.mu.Unlock()
+	if encoding != "gzip" {
+		t.Fatalf("metrics Content-Encoding = %q, want gzip", encoding)
+	}
+	if rawLen >= plainLen {
+		t.Fatalf("repetitive compressed metrics body should be smaller: raw=%d plain=%d", rawLen, plainLen)
+	}
+	_, metrics := exportedMetrics(t, rec.last(t))
+	points := metrics["large.metric"]
+	if len(points) != 1 || points[0].attrs["large_attribute"] != large {
+		t.Fatalf("round-tripped metric points = %#v", points)
+	}
 }
 
 func TestRegisterDBStatsExportsSemconvGaugesAndCounters(t *testing.T) {
